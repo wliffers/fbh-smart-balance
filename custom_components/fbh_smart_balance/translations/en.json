@@ -1,0 +1,18 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "FBH Smart Balance",
+        "description": "Alles ist für Südwall 84 vorbelegt. Mit „Absenden“ bestätigen. Danach erscheint „FBH Balance“ in der Seitenleiste.",
+        "data": {
+          "vl_entity": "Vorlauftemperatur",
+          "outdoor_entity": "Außentemperatur",
+          "heating_entity": "Betriebsart Wärmepumpe"
+        }
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "FBH Smart Balance ist bereits eingerichtet."
+    }
+  }
+}
