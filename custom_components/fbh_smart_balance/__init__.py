@@ -51,7 +51,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             [StaticPathConfig(STATIC_URL, str(Path(__file__).parent / "frontend"), False)]
         )
         hass.http.register_view(ExportView())
-        for handler in (ws_state, ws_set_valve, ws_apply_room, ws_set_soll, ws_set_excluded,
+        for handler in (ws_state, ws_set_valve, ws_apply_room, ws_evaluate_room, ws_set_soll, ws_set_excluded,
                         ws_set_settings, ws_note, ws_reset_learning):
             websocket_api.async_register_command(hass, handler)
         domain_data["static"] = True
@@ -83,28 +83,28 @@ def _manager(hass: HomeAssistant) -> Manager | None:
 
 
 class ExportView(HomeAssistantView):
-    """CSV download of the logs (requires login)."""
+    """CSV download of the protocol: one file with events and measurements (requires login)."""
 
-    url = "/api/fbh_smart_balance/export/{which}"
+    url = "/api/fbh_smart_balance/export"
     name = "api:fbh_smart_balance:export"
     requires_auth = True
 
-    async def get(self, request: web.Request, which: str) -> web.Response:
+    async def get(self, request: web.Request) -> web.Response:
         hass: HomeAssistant = request.app["hass"]
         manager = _manager(hass)
-        if manager is None or which not in ("einstellungen", "messwerte"):
+        if manager is None:
             return web.Response(status=404)
         try:
             days = int(request.query.get("tage", "0")) or None
         except ValueError:
             days = None
-        body = await manager.async_export(which, days)
+        body = await manager.async_export(days)
         suffix = f"_{days}tage" if days else ""
         return web.Response(
             body=body,
             content_type="text/csv",
             charset="utf-8",
-            headers={"Content-Disposition": f'attachment; filename="fbh_{which}{suffix}.csv"'},
+            headers={"Content-Disposition": f'attachment; filename="fbh_protokoll{suffix}.csv"'},
         )
 
 
@@ -139,6 +139,12 @@ def ws_set_valve(hass, connection, msg) -> None:
 @callback
 def ws_apply_room(hass, connection, msg) -> None:
     _run(hass, connection, msg, lambda m: m.apply_room(msg["room"]))
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/evaluate_room", vol.Required("room"): str})
+@callback
+def ws_evaluate_room(hass, connection, msg) -> None:
+    _run(hass, connection, msg, lambda m: m.evaluate_room(msg["room"]))
 
 
 @websocket_api.websocket_command(

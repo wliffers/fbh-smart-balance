@@ -1,13 +1,7 @@
 """Pure calculation functions (no Home Assistant imports, unit-testable)."""
 from __future__ import annotations
 
-import math
-from typing import Iterable
-
-from .const import DESIGN_INDOOR, STEP_DEG
-
-MIN_POINTS = 5       # so viele Messpunkte braucht die Kennlinie mindestens
-FIT_EVERY = 5        # nur bei jedem n-ten Punkt neu berechnen (sonst springen alle Empfehlungen)
+from .const import BAND_START, STEP_DEG
 
 
 def round_step(deg: float, step: float = STEP_DEG) -> float:
@@ -26,103 +20,82 @@ def fmt_u(deg: float | None) -> str:
     return f"{turns} U + {rest_txt}°"
 
 
-def flow_fraction(deg: float, k_exp: float, k_range: float) -> float:
-    """Valve characteristic: share of full-open flow at an angle (0° = open)."""
-    if deg <= 0:
-        return 1.0
-    if deg >= k_range:
+def start_position(q: float | None, q_open: float, close_at: float) -> float:
+    """Start position from the Abgleich: circuits needing less than half the open flow start throttled."""
+    if q is None or q / q_open >= 0.5:
         return 0.0
-    return (1.0 - deg / k_range) ** k_exp
+    return min(BAND_START, close_at)
 
 
-def angle_for_fraction(frac: float, k_exp: float, k_range: float) -> float:
-    """Inverse of flow_fraction."""
-    frac = min(1.0, max(0.0, frac))
-    if frac >= 1.0:
+def ladder_index(pos: float) -> int:
+    """0 = open (below the throttling band), then one per 22.5° step inside the band."""
+    if pos < BAND_START:
+        return 0
+    return 1 + int(round((pos - BAND_START) / STEP_DEG))
+
+
+def step_closer(pos: float, close_at: float) -> float:
+    """Next position towards closed. Unchanged if already closed."""
+    if pos >= close_at:
+        return pos
+    if pos < BAND_START:
+        return min(BAND_START, close_at)
+    return min(pos + STEP_DEG, close_at)
+
+
+def step_open(pos: float, close_at: float) -> float:
+    """Next position towards open. From the first band step it goes straight to open (0°)."""
+    if pos >= close_at:
+        cand = close_at - STEP_DEG
+        return cand if cand >= BAND_START else 0.0
+    if pos <= BAND_START:
         return 0.0
-    if frac <= 0.0:
-        return k_range
-    return k_range * (1.0 - frac ** (1.0 / k_exp))
+    return pos - STEP_DEG
 
 
-def demand_factor(soll: float, outdoor: float | None) -> float:
-    """Relative heat demand compared to the design point (20 °C inside)."""
-    out = 5.0 if outdoor is None else outdoor
-    return max(soll - out, 0.0) / max(DESIGN_INDOOR - out, 2.0)
+def pick_valve(valves: dict[int, tuple[float, float, float]], direction: int) -> int | None:
+    """Which valve of a room to move next.
 
-
-def room_targets(
-    valves: Iterable[int],
-    q: dict[int, float | None],
-    excluded: set[int],
-    soll: float | None,
-    outdoor: float | None,
-    room_factor: float,
-    settings: dict,
-) -> dict[int, float | None]:
-    """Target angle per valve of one room.
-
-    Flow per valve = q (Abgleich) * demand factor * learned room factor.
-    None = no recommendation (excluded or no Abgleich value or no target temperature).
+    valves: {id: (pos, close_at, q)}.  direction +1 = throttle, -1 = open.
+    Throttle: the least throttled valve first, among equals the one that needs the
+    least flow per Abgleich. Open: the most throttled first, among equals the one
+    that needs the most flow.
     """
-    out: dict[int, float | None] = {}
-    if soll is None:
-        return {v: None for v in valves}
-    factor = demand_factor(soll, outdoor) * room_factor
-    for v in valves:
-        qv = q.get(v)
-        if v in excluded or qv is None:
-            out[v] = None
-            continue
-        frac = qv * factor / settings["q_open"]
-        deg = angle_for_fraction(frac, settings["k_exp"], settings["k_range"])
-        deg = round_step(deg)
-        out[v] = min(max(deg, 0.0), settings["travel_deg"])
-    return out
+    best = None
+    for v, (pos, close_at, q) in valves.items():
+        if direction > 0:
+            if pos >= close_at:
+                continue
+            key = (ladder_index(pos), q, v)
+        else:
+            if step_open(pos, close_at) == pos:
+                continue
+            if pos < BAND_START:
+                continue
+            key = (-ladder_index(pos), -q, v)
+        if best is None or key < best[0]:
+            best = (key, v)
+    return best[1] if best else None
 
 
-def learn_room_factor(old: float, soll: float, ist: float, outdoor: float) -> float | None:
-    """New room factor after a measurement phase at the recommended positions.
-
-    Heat loss ~ (inside - outside). If the room ran warmer than wanted, scale the
-    flow down by (soll - out) / (ist - out), and up if colder. Clipped to 0.3 … 3.
-    Returns None if the temperature difference is too small to learn from.
-    """
-    if ist - outdoor < 5.0 or soll - outdoor < 3.0:
+def closure_fraction(spread: float, spread_open: float, spread_closed: float) -> float | None:
+    """0 = behaves like open, 1 = return has cooled to manifold temperature (closed)."""
+    denom = spread_closed - spread_open
+    if denom < 1.5:
         return None
-    new = old * (soll - outdoor) / (ist - outdoor)
-    return min(3.0, max(0.3, new))
+    return max(-0.2, min(1.2, (spread - spread_open) / denom))
 
 
-def fit_characteristic(
-    points: list[dict], k_exp: float, k_range: float, travel: float
-) -> tuple[float, float, float] | None:
-    """Fit exponent and range of the characteristic to measured flow ratios.
+def common_bias(devs: list[float], tol: float) -> float:
+    """Deviation shared by all rooms = heating curve, not valves.
 
-    Each point: {"a": angle before, "b": angle after, "ratio": flow_after / flow_before}
-    (ratio estimated from spread_before / spread_after).
-    Returns (k_exp, k_range, rms of log error) or None if fewer than MIN_POINTS usable points.
+    Only if even the room with the highest demand is too warm (or the one with the
+    lowest demand too cold). Needs at least 3 rooms.
     """
-    usable = [p for p in points if p.get("ratio") and 0.05 <= p["ratio"] <= 20 and p["a"] != p["b"]]
-    if len(usable) < MIN_POINTS:
-        return None
-    best: tuple[float, float, float] | None = None
-    ranges = [r for r in (270 + 22.5 * i for i in range(25)) if r <= travel] or [k_range]
-    for k_range_c in ranges:
-        for i in range(8, 81):
-            k_exp_c = i * 0.05
-            err = 0.0
-            n = 0
-            for p in usable:
-                fa = flow_fraction(p["a"], k_exp_c, k_range_c)
-                fb = flow_fraction(p["b"], k_exp_c, k_range_c)
-                if fa <= 0.01 or fb <= 0.01:
-                    err += 4.0
-                    n += 1
-                    continue
-                err += (math.log(fb / fa) - math.log(p["ratio"])) ** 2
-                n += 1
-            rms = math.sqrt(err / n)
-            if best is None or rms < best[2] - 1e-9:
-                best = (round(k_exp_c, 2), k_range_c, rms)
-    return best
+    if len(devs) < 3:
+        return 0.0
+    if min(devs) > tol:
+        return min(devs)
+    if max(devs) < -tol:
+        return max(devs)
+    return 0.0

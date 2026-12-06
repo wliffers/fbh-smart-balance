@@ -1,16 +1,16 @@
 # FBH Smart Balance
 
-Abgleich-Helfer für die Fußbodenheizung Südwall 84 (16 Kreise, Ventile von Hand gedreht).
+Abgleich-Helfer für die Fußbodenheizung Südwall 84 (16 Kreise, Ventile von Hand gedreht, keine Durchflussmesser).
 
-- Wunschtemperatur je Raum eingeben → die App zeigt für jedes Ventil, wie es stehen soll, immer als **„n U + r°“** (z. B. „1 U + 90°“).
-- Grundlage: hydraulischer Abgleich (Durchfluss je Kreis). Räume mit mehreren Kreisen werden gemeinsam berechnet.
-- Lernt selbst:
-  - **Raumfaktor:** Nach jeder Messphase (24 h, davon 12 h Heizbetrieb) bei eingestellten Ventilen wird die Empfehlung an die tatsächliche Raumtemperatur angepasst.
-  - **Ventilkennlinie:** Aus der Spreizung vor und ca. 30 min nach jeder Ventiländerung. Ab 5 Messpunkten wird die Kennlinie berechnet, danach bei jedem 5. Punkt neu.
-- Sind die meisten Räume gleichzeitig zu warm oder zu kalt, ist das Sache der Heizkurve. Die App meldet das als Hinweis und gleicht mit den Ventilen nur die Unterschiede zwischen den Räumen aus.
-- Die Empfehlung hängt nicht vom aktuellen Wetter ab (feste Bezugstemperatur 5 °C), damit sie nicht täglich springt.
-- Erkennt falsche Zuordnung: reagiert nach einer Änderung ein anderer Rücklauf statt des eigenen, gibt es einen Eintrag „Auffällig“.
-- Alles wird protokolliert. Export als CSV (Excel, Trennzeichen `;`) direkt aus der App.
+## Wie es arbeitet
+
+- Stellung immer **ab offen** (Stift berührt = 0 U + 0°), Anzeige als **„n U + r°“**.
+- Messung am 06.12.2026: Die Ventile drosseln bis etwa 0 U + 225° nicht und sind ab etwa 1 U + 0° zu. Der Rest bis zum Anschlag (1 U + 270°) ist Leerweg. Geregelt wird deshalb nur zwischen **0 U + 270°** und dem Schließpunkt, in Schritten von 22,5°.
+- Der **Schließpunkt** liegt bei jedem Ventil etwas anders. Die App misst ihn am Rücklauf (ca. 40 min nach dem Drehen im Heizbetrieb) und merkt ihn sich je Ventil. Ist ein Ventil zu, obwohl es nur drosseln sollte, empfiehlt sie einen Schritt zurück.
+- **Wunschtemperatur je Raum:** Nach jeder Messphase (24 h, davon 12 h Heizbetrieb) vergleicht die App Ist und Soll und verstellt **ein** Ventil des Raums um einen Schritt. „Jetzt bewerten“ macht denselben Schritt sofort.
+- **Abgleich:** Kreise mit wenig Bedarf (l/min laut Abgleich) werden zuerst gedrosselt, Kreise mit viel Bedarf zuerst geöffnet. Bei einer Neuinstallation starten Kreise unter der Hälfte des offenen Durchflusses bei 0 U + 270°.
+- **Heizkurve:** Sind alle Räume zu warm (auch der mit dem höchsten Bedarf) oder alle zu kalt, wird dieser gemeinsame Anteil herausgerechnet. Die Ventile gleichen nur die Unterschiede aus.
+- **Protokoll:** eine Datei `/config/fbh_smart_balance/protokoll.csv`. Jede Zeile (Änderung, Empfehlung, Hinweis, Messung alle 10 min) enthält alle Raumtemperaturen, Rückläufe, Spreizungen, Stellungen und Ziele. Export als CSV (Excel, Trennzeichen `;`) aus der App.
 - Eigene Seite „FBH Balance“ in der Seitenleiste, Ansicht für Handy und PC.
 
 ## Installation (HACS)
@@ -21,15 +21,11 @@ Abgleich-Helfer für die Fußbodenheizung Südwall 84 (16 Kreise, Ventile von Ha
 4. Einstellungen → Geräte & Dienste → **Integration hinzufügen** → „FBH Smart Balance“ → **Absenden** (alles vorbelegt).
 5. In der Seitenleiste erscheint **FBH Balance**.
 
-## Erste Schritte
+## Update
 
-1. Raum antippen → Wunschtemperatur einstellen.
-2. Ventile so drehen wie angezeigt → **Erledigt** (oder **Anders eingestellt**, wenn es anders steht).
-3. Nach 24 h wertet die App aus und passt die Empfehlung an, falls nötig.
-
-0 U + 0° = offen (Stift berührt). Ganz zu = 1 U + 270° (630°). V8 und V12 sind als „bewusst zu“ vorbelegt.
+HACS → FBH Smart Balance → ⋮ → **Erneut herunterladen** → Home Assistant neu starten. Stellungen, Wunschtemperaturen und Gelerntes bleiben erhalten.
 
 ## Daten
 
-- Einstellungen und Gelerntes: Home-Assistant-Speicher (`.storage/fbh_smart_balance_v2`), bleibt bei Updates erhalten.
-- Protokolle: `/config/fbh_smart_balance/einstellungen.csv` und `messwerte.csv` (alle 10 min).
+- Einstellungen und Gelerntes: Home-Assistant-Speicher (`.storage/fbh_smart_balance_v2`).
+- Protokoll: `/config/fbh_smart_balance/protokoll.csv`. Die Dateien `einstellungen.csv` und `messwerte.csv` aus Version 0.2 bleiben liegen, werden aber nicht mehr geschrieben.

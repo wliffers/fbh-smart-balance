@@ -16,7 +16,8 @@ const STATUS = {
   adjust: ["Ventile anpassen", "var(--warning-color, #f59e0b)", 1],
   setup: ["Wunschtemperatur fehlt", "var(--secondary-text-color)", 2],
   measuring: ["Messung läuft", "var(--info-color, #3b82f6)", 3],
-  nocalc: ["Keine Berechnung", "var(--secondary-text-color)", 5],
+  limit: ["Grenze erreicht", "var(--warning-color, #f59e0b)", 3],
+  nocalc: ["Keine Empfehlung", "var(--secondary-text-color)", 5],
   ok: ["Passt", "var(--success-color, #22c55e)", 4],
 };
 
@@ -79,15 +80,15 @@ class FbhBalancePanel extends HTMLElement {
 
   _load() { if (this._s.edit === null && this._s.editSet === null) this._call("state"); }
 
-  async _download(which) {
+  async _download() {
     try {
-      const res = await this._hass.fetchWithAuth(`/api/${DOMAIN}/export/${which}?tage=${this._s.range}`);
+      const res = await this._hass.fetchWithAuth(`/api/${DOMAIN}/export?tage=${this._s.range}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `fbh_${which}${this._s.range ? "_" + this._s.range + "tage" : ""}.csv`;
+      a.download = `fbh_protokoll${this._s.range ? "_" + this._s.range + "tage" : ""}.csv`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -122,6 +123,7 @@ class FbhBalancePanel extends HTMLElement {
       }
       case "done": this._call("set_valve", { valve: Number(el.dataset.v), deg: valve(Number(el.dataset.v)).target }); return;
       case "apply": this._call("apply_room", { room: el.dataset.v }); return;
+      case "evaluate": this._call("evaluate_room", { room: el.dataset.v }); return;
       case "edit": {
         const id = Number(el.dataset.v);
         if (s.edit === id) { s.edit = null; break; }
@@ -142,7 +144,7 @@ class FbhBalancePanel extends HTMLElement {
         this._call("set_excluded", { valve: id, excluded: !valve(id).excluded }); return;
       }
       case "range": s.range = Number(el.dataset.v); break;
-      case "export": this._download(el.dataset.v); return;
+      case "export": this._download(); return;
       case "note-save": {
         const t = s.note.trim(); s.note = "";
         if (t) this._call("note", { text: t }); else this._render();
@@ -222,20 +224,67 @@ class FbhBalancePanel extends HTMLElement {
       <div class="foot">Außen ${num(d.outdoor)} °C · Vorlauf ${num(d.vl)} °C · ${d.heating ? "Heizbetrieb" : "kein Heizbetrieb"}</div>`;
   }
 
+  // Drehscheibe: 0° oben, im Uhrzeigersinn = zudrehen. Zeigt Stellung jetzt, Ziel und den Drehweg.
+  _dial(from, to) {
+    const C = 100, R = 70;
+    const pt = (deg, r) => {
+      const a = ((deg % 360) - 90) * Math.PI / 180;
+      return [(C + r * Math.cos(a)).toFixed(1), (C + r * Math.sin(a)).toFixed(1)];
+    };
+    const diff = to - from;
+    const closing = diff > 0;
+    const col = closing ? "var(--warning-color,#f59e0b)" : "var(--info-color,#3b82f6)";
+    let ticks = "";
+    for (let i = 0; i < 16; i++) {
+      const d = i * 22.5, major = i % 4 === 0;
+      const [x1, y1] = pt(d, R + 4), [x2, y2] = pt(d, R + (major ? 14 : 9));
+      ticks += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="var(--secondary-text-color)" stroke-width="${major ? 2 : 1}"/>`;
+    }
+    const labels = [[0, "0°"], [90, "90°"], [180, "180°"], [270, "270°"]].map(([d, t]) => {
+      const [x, y] = pt(d, R + 24);
+      return `<text x="${x}" y="${y}" font-size="11" text-anchor="middle" dominant-baseline="central" fill="var(--secondary-text-color)">${t}</text>`;
+    }).join("");
+    let arc = "";
+    const span = Math.min(Math.abs(diff), 359.9);
+    if (span > 0) {
+      const [sx, sy] = pt(from, R);
+      const end = from + (closing ? span : -span);
+      const [ex, ey] = pt(end, R);
+      arc = `<path d="M ${sx} ${sy} A ${R} ${R} 0 ${span > 180 ? 1 : 0} ${closing ? 1 : 0} ${ex} ${ey}" fill="none" stroke="${col}" stroke-width="10" stroke-linecap="butt"/>`;
+      // Pfeilspitze am Ziel, in Drehrichtung
+      const tip = pt(end + (closing ? 7 : -7), R), b1 = pt(end, R - 10), b2 = pt(end, R + 10);
+      arc += `<polygon points="${tip[0]},${tip[1]} ${b1[0]},${b1[1]} ${b2[0]},${b2[1]}" fill="${col}"/>`;
+    }
+    const [fx, fy] = pt(from, R - 16), [tx, ty] = pt(to, R - 16);
+    const hand = (x, y, c, w, dash) => `<line x1="${C}" y1="${C}" x2="${x}" y2="${y}" stroke="${c}" stroke-width="${w}" stroke-linecap="round" ${dash ? 'stroke-dasharray="4 4"' : ""}/>`;
+    const turns = Math.floor(Math.abs(diff) / 360);
+    const mid = span === 0 ? "bleibt" : fmtU(Math.abs(diff));
+    const dir = span === 0 ? "" : (closing ? "zudrehen ↻" : "aufdrehen ↺");
+    return `<div class="dial"><svg viewBox="-14 -6 228 212" width="200" height="186" role="img" aria-label="Drehweg: ${mid} ${dir}">
+      <circle cx="${C}" cy="${C}" r="${R}" fill="none" stroke="var(--divider-color)" stroke-width="10"/>
+      ${ticks}${labels}${arc}
+      ${hand(fx, fy, "var(--secondary-text-color)", 3, true)}
+      ${span === 0 ? "" : hand(tx, ty, col, 4, false)}
+      <circle cx="${C}" cy="${C}" r="5" fill="var(--primary-text-color)"/>
+    </svg>
+    <div class="dialtxt"><div class="big" style="color:${span === 0 ? "var(--success-color,#22c55e)" : col}">${mid}</div>
+      <div class="t">${dir}</div>
+      ${turns ? `<div class="sub">davon ${turns} volle Umdrehung${turns > 1 ? "en" : ""}</div>` : ""}
+      <div class="sub">gestrichelt: jetzt ${fmtU(from)}</div>
+      ${span === 0 ? "" : `<div class="sub">Zeiger: Ziel ${fmtU(to)}</div>`}</div></div>`;
+  }
+
+  _stateChip(v) {
+    if (!v.state) return "";
+    const c = v.state === "zu" ? "var(--error-color,#ef4444)" : v.state === "gedrosselt" ? "var(--warning-color,#f59e0b)" : "var(--success-color,#22c55e)";
+    return ` · <span style="color:${c}">gemessen: ${v.state}</span>`;
+  }
+
   _valveRow(v) {
     const s = this._s;
     let right;
-    let sub;
-    if (v.excluded) {
-      right = `<span class="muted">bewusst zu</span>`;
-      sub = `jetzt ${esc(v.pos_txt)}`;
-    } else if (v.target === null) {
-      right = `<span class="muted">kein Abgleichwert</span>`;
-      sub = `jetzt ${esc(v.pos_txt)}`;
-    } else {
-      right = `<span class="big">${esc(v.target_txt)}</span>`;
-      sub = `jetzt ${esc(v.pos_txt)}`;
-    }
+    if (v.excluded) right = `<span class="muted">bewusst zu</span>`;
+    else right = `<span class="big">${v.target_closed ? "zu · " : ""}${esc(v.target_txt)}</span>`;
     const move = v.move === null ? "" : `<span style="color:${v.move === 0 ? "var(--success-color,#22c55e)" : "var(--warning-color,#f59e0b)"}">${esc(v.move_txt)}</span>`;
     const actions = s.edit === v.id ? this._editor() : `
       <div class="acts">
@@ -245,14 +294,18 @@ class FbhBalancePanel extends HTMLElement {
     return `
       <div class="card valve">
         <div class="line"><span class="t">V${v.id} <span class="sub">${esc(v.schild)}</span></span>${right}</div>
-        <div class="line sub"><span>${sub} · Spreizung ${num(v.spread)} K</span>${move}</div>
+        <div class="line sub"><span>jetzt ${esc(v.pos_txt)}${this._stateChip(v)}</span>${move}</div>
+        <div class="sub">Rücklauf ${num(v.rl)} °C · Spreizung ${num(v.spread)} K</div>
+        ${v.move && s.edit !== v.id ? this._dial(v.pos, v.target) : ""}
         ${actions}
       </div>`;
   }
 
   _editor() {
     const s = this._s;
+    const cur = s.data.valves.find((v) => v.id === s.edit);
     return `
+      ${cur ? this._dial(cur.pos, s.editVal) : ""}
       <div class="editor">
         <button class="sq" data-a="step" data-v="-1" aria-label="22,5 Grad auf">−</button>
         <div class="ev"><div class="big">${fmtU(s.editVal)}</div><div class="sub">${num(s.editVal, 1)}° ab offen</div></div>
@@ -268,7 +321,7 @@ class FbhBalancePanel extends HTMLElement {
     const d = this._s.data;
     const r = d.rooms.find((x) => x.slug === this._s.room) || this._roomsSorted()[0];
     const vs = r.valves.map((id) => d.valves.find((v) => v.id === id));
-    const pending = vs.some((v) => v.move);
+    const pending = vs.filter((v) => v.move).length;
     const soll = r.soll === null
       ? `<button class="btn pri wide" data-a="soll" data-room="${r.slug}" data-v="set">Wunschtemperatur festlegen (20 °C)</button>`
       : `<div class="stepper">
@@ -276,18 +329,18 @@ class FbhBalancePanel extends HTMLElement {
           <div class="soll">${num(r.soll)} °C</div>
           <button class="sq" data-a="soll" data-room="${r.slug}" data-v="0.5" aria-label="0,5 Grad mehr">+</button>
         </div>`;
-    const kl = d.kennlinie;
+    const canEval = r.soll !== null && !pending && r.status !== "nocalc" && r.ist !== null;
     return `
       ${this._desktop ? "" : `<button class="back" data-a="view" data-v="home">‹ Übersicht</button>`}
       <h2>${esc(r.name)}</h2>
       <div class="sub">Ist ${num(r.ist)} °C · Außen ${num(d.outdoor)} °C · Vorlauf ${num(d.vl)} °C</div>
       <div class="sub" style="color:${STATUS[r.status][1]};margin-top:4px">● ${esc(this._statusText(r))}</div>
       <div class="card"><div class="lbl">Wunschtemperatur</div>${soll}</div>
-      <div class="lbl">So einstellen${vs.length > 1 ? ` <span class="sub">· ${vs.length} Kreise gemeinsam</span>` : ""}</div>
+      <div class="lbl">Ventile${vs.length > 1 ? ` <span class="sub">· ${vs.length} Kreise, pro Schritt wird eines verstellt</span>` : ""}</div>
       ${vs.map((v) => this._valveRow(v)).join("")}
-      ${pending ? `<button class="btn pri wide" data-a="apply" data-v="${r.slug}">Alle wie angezeigt eingestellt</button>` : ""}
-      ${r.status === "nocalc" ? `<div class="sub">Für diesen Raum gibt es keine Empfehlung (kein Abgleichwert oder Ventil bewusst zu). Protokolliert wird trotzdem.</div>` : ""}
-      <div class="foot">Basis: Abgleich · Raumfaktor ${num(r.factor, 2)} · Kennlinie: ${kl.fitted ? `gelernt aus ${kl.points} Punkten` : `Startannahme, ${kl.points} Punkte`}. Jede Änderung wird protokolliert.</div>`;
+      ${pending > 1 ? `<button class="btn pri wide" data-a="apply" data-v="${r.slug}">Alle wie angezeigt eingestellt</button>` : ""}
+      ${canEval ? `<button class="btn wide" data-a="evaluate" data-v="${r.slug}">Jetzt bewerten (nicht 24 h warten)</button>` : ""}
+      <div class="foot">Stellung immer ab offen (Stift berührt). Bis 0 U + 225° drosseln die Ventile nicht, geregelt wird ab 0 U + 270° in Schritten von 22,5°. Ob ein Ventil offen, gedrosselt oder zu ist, misst die App ca. 40 min nach dem Drehen am Rücklauf. Alles wird protokolliert.</div>`;
   }
 
   _valves() {
@@ -295,13 +348,13 @@ class FbhBalancePanel extends HTMLElement {
     const roomName = (slug) => d.rooms.find((r) => r.slug === slug).name;
     return `
       <h2>Ventilstellungen</h2>
-      <div class="sub">0 U + 0° = offen (Stift berührt). Ganz zu = ${fmtU(d.settings.travel_deg)}. Antippen zum Ändern.</div>
+      <div class="sub">0 U + 0° = offen (Stift berührt). Anschlag = ${fmtU(d.settings.travel_deg)}. Zu sind die Ventile schon ab etwa 1 U + 0°. Antippen zum Ändern.</div>
       <div class="list">
       ${d.valves.map((v) => `
         <div class="vrow">
           <button class="row" data-a="edit" data-v="${v.id}">
             <div class="grow"><div class="t">V${v.id} <span class="sub">${esc(v.schild)}</span></div>
-            <div class="sub">${esc(roomName(v.room))}${v.excluded ? " · bewusst zu" : ""}</div></div>
+            <div class="sub">${esc(roomName(v.room))}${v.excluded ? " · bewusst zu" : ""}${this._stateChip(v)}</div></div>
             <div class="right"><div class="t">${esc(v.pos_txt)}</div><div class="sub">RL ${num(v.rl)} °C</div></div>
           </button>
           ${this._s.edit === v.id ? `${this._editor()}
@@ -314,16 +367,15 @@ class FbhBalancePanel extends HTMLElement {
     const s = this._s;
     const d = s.data;
     const ranges = [[7, "7 Tage"], [30, "30 Tage"], [90, "90 Tage"], [0, "Alles"]];
-    const color = (t) => (t === "Auffällig" ? "var(--warning-color,#f59e0b)" : t === "Gelernt" || t === "Messphase" ? "var(--success-color,#22c55e)" : "var(--primary-text-color)");
+    const color = (t) => (t === "Auffällig" || t === "Grenze" || t === "Schließpunkt" ? "var(--warning-color,#f59e0b)" : t === "Messphase" ? "var(--success-color,#22c55e)" : "var(--primary-text-color)");
     const time = (iso) => new Date(iso).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
     return `
       <h2>Protokoll</h2>
       <div class="card">
         <div class="lbl">Exportieren</div>
         <div class="chips">${ranges.map(([v, l]) => `<button class="chip ${s.range === v ? "on" : ""}" data-a="range" data-v="${v}">${l}</button>`).join("")}</div>
-        <button class="btn pri wide" data-a="export" data-v="einstellungen">Einstellungen als CSV</button>
-        <button class="btn wide" data-a="export" data-v="messwerte">Messwerte als CSV (alle 10 min)</button>
-        <div class="sub">Trennzeichen „;“, öffnet direkt in Excel.</div>
+        <button class="btn pri wide" data-a="export">Protokoll als CSV</button>
+        <div class="sub">Eine Datei: alle Änderungen und Hinweise plus Messwerte alle 10 min. Trennzeichen „;“, öffnet direkt in Excel.</div>
       </div>
       <div class="card">
         <div class="lbl">Notiz</div>
@@ -349,47 +401,27 @@ class FbhBalancePanel extends HTMLElement {
     return `<button class="row card" data-a="set-edit" data-v="${key}"><div class="grow"><div class="lbl">${label}</div><div class="big">${value}</div></div><div class="chev">›</div></button>`;
   }
 
-  _curve() {
-    const k = this._s.data.kennlinie;
-    const max = this._s.data.settings.travel_deg;
-    const W = 320, H = 130, L = 30, B = 110;
-    const pts = k.curve.map(([deg, f]) => `${(L + (deg / max) * (W - L - 10)).toFixed(1)},${(B - f * 100).toFixed(1)}`).join(" ");
-    return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="130" role="img" aria-label="Durchfluss über Ventilstellung">
-      <line x1="${L}" y1="${B}" x2="${W - 10}" y2="${B}" stroke="var(--divider-color)"/>
-      <line x1="${L}" y1="10" x2="${L}" y2="${B}" stroke="var(--divider-color)"/>
-      <polyline points="${pts}" fill="none" stroke="var(--primary-color)" stroke-width="2.5" ${k.fitted ? "" : 'stroke-dasharray="6 5"'}/>
-      <text x="${L}" y="125" font-size="10" fill="var(--secondary-text-color)">0°</text>
-      <text x="${L + (360 / max) * (W - L - 10) - 8}" y="125" font-size="10" fill="var(--secondary-text-color)">1 U</text>
-      <text x="${W - 70}" y="125" font-size="10" fill="var(--secondary-text-color)">${fmtU(max)}</text>
-      <text x="0" y="16" font-size="10" fill="var(--secondary-text-color)">100%</text>
-    </svg>`;
-  }
-
   _settings() {
     const s = this._s;
     const d = s.data;
-    const k = d.kennlinie;
     const roomName = (slug) => d.rooms.find((r) => r.slug === slug).name;
     return `
       <h2>Einstellungen</h2>
-      ${this._settingRow("travel_deg", "Stellweg (offen bis ganz zu)", `${fmtU(d.settings.travel_deg)} = ${num(d.settings.travel_deg, 0)}°`)}
+      ${this._settingRow("travel_deg", "Stellweg (offen bis Anschlag)", `${fmtU(d.settings.travel_deg)} = ${num(d.settings.travel_deg, 0)}°`)}
       ${this._settingRow("tolerance", "Toleranz Raumtemperatur", `± ${num(d.settings.tolerance)} K`)}
       ${this._settingRow("phase_hours", "Dauer einer Messphase", `${num(d.settings.phase_hours, 0)} h`)}
       <div class="card">
-        <div class="line"><span class="lbl">Ventilkennlinie</span><span class="sub">${k.fitted ? "gelernt" : "Startannahme"}</span></div>
-        ${this._curve()}
-        <div class="sub">${k.points} Messpunkte${k.fitted ? `, Abweichung ${num(k.rms, 2)}` : ` (ab ${k.min_points} Punkten wird gelernt)`}. Exponent ${num(k.k_exp, 2)}, kein Durchfluss ab ${esc(k.k_range_txt)}.</div>
-        <div class="sub">Ein Punkt entsteht ca. 40 min nach jeder Ventiländerung im Heizbetrieb aus der Spreizung vorher und nachher. Neu berechnet wird bei jedem ${k.fit_every}. Punkt.</div>
+        <div class="lbl">Schließpunkt je Ventil</div>
+        <div class="sub">Ab dieser Stellung ist das Ventil zu. „gemessen“ = am Rücklauf erkannt, sonst Annahme.</div>
+        ${d.valves.map((v) => `<div class="line sub"><span>V${v.id} ${esc(roomName(v.room))}</span><span>${esc(v.close_txt)} · ${v.close_learned ? "gemessen" : "Annahme"}</span></div>`).join("")}
+        <div class="sub">Rücklauf eines geschlossenen Kreises: ${num(d.amb)} °C</div>
       </div>
       <div class="card">
-        <div class="lbl">Raumfaktoren (gelernt)</div>
-        ${d.rooms.map((r) => `<div class="line sub"><span>${esc(r.name)}</span><span>${num(r.factor, 2)}</span></div>`).join("")}
-      </div>
-      <div class="card">
-        <div class="lbl">Grundwerte aus dem Abgleich</div>
+        <div class="lbl">Abgleich (bestimmt die Reihenfolge)</div>
+        <div class="sub">Kreise mit wenig Bedarf werden zuerst gedrosselt, Kreise mit viel Bedarf zuerst geöffnet.</div>
         ${d.valves.map((v) => `<div class="line sub"><span>V${v.id} ${esc(roomName(v.room))}</span><span>${v.q === null ? "kein Wert" : num(v.q, 2) + " l/min"}</span></div>`).join("")}
       </div>
-      <button class="btn wide ${s.confirmReset ? "warn" : ""}" data-a="reset">${s.confirmReset ? "Wirklich zurücksetzen? Nochmal tippen" : "Gelerntes zurücksetzen"}</button>
+      <button class="btn wide ${s.confirmReset ? "warn" : ""}" data-a="reset">${s.confirmReset ? "Wirklich zurücksetzen? Nochmal tippen" : "Gemessene Schließpunkte zurücksetzen"}</button>
       <div class="foot">Version ${esc(d.version)}</div>`;
   }
 
@@ -484,6 +516,9 @@ textarea{width:100%;box-sizing:border-box;border-radius:10px;border:1px solid va
 .err{background:var(--error-color,#ef4444);color:#fff;border-radius:10px;padding:10px 12px;margin-bottom:12px}
 .chk{display:flex;gap:8px;align-items:center;padding:8px 0 12px;font-size:14px}
 .chk input{width:20px;height:20px}
+.dial{display:flex;align-items:center;gap:8px;margin:8px 0;flex-wrap:wrap}
+.dial svg{flex:0 0 auto;max-width:55%;height:auto}
+.dialtxt{flex:1;min-width:110px}
 .vrow{border-bottom:1px solid var(--divider-color)}
 .vrow .row{border-bottom:0}
 nav.bottom{position:fixed;left:0;right:0;bottom:0;display:flex;background:var(--card-background-color);border-top:1px solid var(--divider-color);padding-bottom:env(safe-area-inset-bottom)}

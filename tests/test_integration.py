@@ -7,20 +7,24 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 import pytest
 
 from custom_components.fbh_smart_balance.const import (
-    DEFAULT_HEATING, DEFAULT_OUTDOOR, DEFAULT_VL, DOMAIN, ROOMS, SETTINGS_HEADER, VALVES,
+    DEFAULT_HEATING, DEFAULT_OUTDOOR, DEFAULT_VL, DOMAIN, ROOM_BY_SLUG, ROOMS, VALVES,
 )
 
 HEAT = "heatpump_operationmode_heating"
 
 
-def set_base(hass, ist=21.0, rl=26.0, vl=33.0):
+def set_base(hass, ist=21.0, rl=25.0, vl=35.0):
     hass.states.async_set(DEFAULT_VL, str(vl))
-    hass.states.async_set(DEFAULT_OUTDOOR, "8.0")
+    hass.states.async_set(DEFAULT_OUTDOOR, "5.0")
     hass.states.async_set(DEFAULT_HEATING, HEAT)
     for r in ROOMS:
         hass.states.async_set(r["temp"], str(ist))
-    for c in VALVES.values():
-        hass.states.async_set(c["rl"], str(rl))
+    for v, c in VALVES.items():
+        hass.states.async_set(c["rl"], "20.0" if v in (8, 12) else str(rl))   # V8/V12 sind zu
+
+
+def set_ist(hass, slug, value):
+    hass.states.async_set(ROOM_BY_SLUG[slug]["temp"], str(value))
 
 
 @pytest.fixture
@@ -39,18 +43,25 @@ async def setup(hass):
     return entry, hass.data[DOMAIN]["manager"]
 
 
-async def run(mgr, hass, start, minutes, step=5):
+async def run(mgr, hass, start, minutes, step=5, freezer=None):
     t = start
     for _ in range(int(minutes / step)):
         t += timedelta(minutes=step)
+        if freezer:
+            freezer.move_to(t)
         await mgr.async_sample(t)
     await hass.async_block_till_done()
     return t
 
 
-def rows(path):
-    lines = path.read_text(encoding="utf-8").strip().splitlines()
-    return [ln.split(";") for ln in lines]
+def rows(cfgdir):
+    lines = (cfgdir / "fbh_smart_balance" / "protokoll.csv").read_text(encoding="utf-8").strip().splitlines()
+    head = lines[0].split(";")
+    return head, [dict(zip(head, ln.split(";"))) for ln in lines[1:]]
+
+
+def logs(mgr, typ):
+    return [e for e in mgr.data["log"] if e["typ"] == typ]
 
 
 async def test_config_flow_prefilled(hass: HomeAssistant, cfgdir):
@@ -64,169 +75,198 @@ async def test_config_flow_prefilled(hass: HomeAssistant, cfgdir):
     assert "fbh-balance" in hass.data["frontend_panels"]
 
 
-async def test_defaults_and_ws(hass: HomeAssistant, cfgdir, hass_ws_client):
+async def test_fresh_start_and_ws(hass: HomeAssistant, cfgdir, hass_ws_client):
     await setup(hass)
     ws = await hass_ws_client(hass)
     await ws.send_json({"id": 1, "type": f"{DOMAIN}/state"})
     snap = (await ws.receive_json())["result"]
     v = {x["id"]: x for x in snap["valves"]}
-    assert v[8]["excluded"] and v[12]["excluded"] and v[12]["pos"] == 630
-    assert v[1]["pos"] == 0 and snap["settings"]["travel_deg"] == 630
-    await ws.send_json({"id": 2, "type": f"{DOMAIN}/set_soll", "room": "wohnzimmer", "value": 20})
+    assert v[8]["excluded"] and v[12]["excluded"] and v[12]["pos"] == 630 and v[12]["target"] is None
+    assert v[1]["target_txt"] == "0 U + 270°" and v[1]["move_txt"] == "0 U + 270° zudrehen"   # 0,43 l/min
+    assert v[13]["target"] == 0 and v[13]["move"] == 0                                          # 2,44 l/min
+    assert v[6]["close_at"] == 315 and v[6]["close_learned"] and not v[7]["close_learned"]
+    await ws.send_json({"id": 2, "type": f"{DOMAIN}/set_soll", "room": "diele_wohnzimmer", "value": 21})
+    snap = (await ws.receive_json())["result"]
+    assert next(r for r in snap["rooms"] if r["slug"] == "diele_wohnzimmer")["status"] == "adjust"
+    await ws.send_json({"id": 3, "type": f"{DOMAIN}/apply_room", "room": "diele_wohnzimmer"})
     snap = (await ws.receive_json())["result"]
     v = {x["id"]: x for x in snap["valves"]}
-    assert v[14]["target_txt"] == "0 U + 67,5°" and v[14]["move_txt"] == "0 U + 67,5° zudrehen"
-    assert v[16]["target_txt"] == "0 U + 247,5°"
-    room = next(r for r in snap["rooms"] if r["slug"] == "wohnzimmer")
-    assert room["status"] == "adjust"
-    await ws.send_json({"id": 3, "type": f"{DOMAIN}/apply_room", "room": "wohnzimmer"})
-    snap = (await ws.receive_json())["result"]
-    v = {x["id"]: x for x in snap["valves"]}
-    assert v[14]["pos"] == 67.5 and v[14]["move"] == 0 and v[12]["pos"] == 630
+    assert v[1]["pos"] == 270 and v[1]["move"] == 0 and v[8]["pos"] == 630
 
 
-async def test_settings_csv_and_export(hass: HomeAssistant, cfgdir, hass_client):
+async def test_migration_keeps_positions(hass: HomeAssistant, cfgdir, hass_storage):
+    hass_storage[f"{DOMAIN}_v2"] = {
+        "version": 1, "minor_version": 1, "key": f"{DOMAIN}_v2",
+        "data": {
+            "settings": {"travel_deg": 630.0, "excluded": [], "k_exp": 0.4, "k_range": 630.0, "q_open": 2.3,
+                         "tolerance": 0.3, "phase_hours": 24.0, "phase_heating_hours": 12.0, "ref_outdoor": 5.0},
+            "valves": {str(v): 0.0 for v in VALVES} | {"1": 225.0, "6": 315.0, "15": 540.0},
+            "soll": {"thea": 20.0}, "room_factor": {}, "kennlinie": {"points": [1, 2]}, "log": [], "checks": [],
+            "phases": {}, "room_status": {},
+        },
+    }
     _, mgr = await setup(hass)
-    mgr.set_soll("kueche", 21.0)
-    mgr.set_valve(13, 45.0)
-    await hass.async_block_till_done()
-    data = rows(cfgdir / "fbh_smart_balance" / "einstellungen.csv")
-    assert data[0] == SETTINGS_HEADER
-    ventil = [r for r in data if r[1] == "Ventil"][-1]
-    rec = dict(zip(SETTINGS_HEADER, ventil))
-    assert rec["ventil"] == "V13" and rec["nachher"] == "0 U + 45°" and rec["vorher_grad"] == "0,0"
-    assert rec["soll"] == "21,0" and rec["vorlauf"] == "33,0" and rec["spreizung"] == "7,0"
-    assert rec["wie_empfohlen"] in ("ja", "nein") and rec["empfohlen"].endswith("°")
+    assert mgr.target(1) == 225 and mgr.target(6) == 315 and mgr.target(15) == 540
+    assert "kennlinie" not in mgr.data and "k_exp" not in mgr.settings
+    assert mgr.data["soll"]["thea"] == 20.0 and mgr.at_targets("diele_wohnzimmer")
+    snap = {x["id"]: x for x in mgr.snapshot()["valves"]}
+    assert snap[6]["pos_closed"] and snap[15]["pos_closed"] and not snap[1]["pos_closed"]
+
+
+async def test_one_csv_file_and_export(hass: HomeAssistant, cfgdir, hass_client):
+    _, mgr = await setup(hass)
+    for val in (20.0, 20.5, 21.0, 20.5, 20.0, 19.5):      # sechsmal getippt: eine Zeile
+        mgr.set_soll("kueche", val)
+    mgr.set_valve(13, 270.0)
+    mgr.add_note("=SUMME(A1)\nzweite; Zeile")
+    await run(mgr, hass, dt_util.utcnow(), 20)
+    head, data = rows(cfgdir)
+    assert head[:8] == ["zeit", "typ", "raum", "ventil", "text", "vorher", "nachher", "empfohlen"]
+    assert "kueche_soll" in head and "V16_ziel" in head
+    soll = [r for r in data if r["typ"] == "Soll"]
+    assert len(soll) == 1 and soll[0]["vorher"] == "" and soll[0]["nachher"] == "19,5 °C"
+    ventil = next(r for r in data if r["typ"] == "Ventil")
+    assert ventil["ventil"] == "V13" and ventil["nachher"] == "270,0" and ventil["V13_grad"] == "270,0"
+    assert ventil["vorlauf"] == "35,0" and ventil["V13_spreizung"] == "10,0" and ventil["kueche_soll"] == "19,5"
+    assert next(r for r in data if r["typ"] == "Notiz")["text"] == "'=SUMME(A1) zweite, Zeile"
+    mess = [r for r in data if r["typ"] == "Messung"]
+    assert len(mess) == 2 and mess[0]["V1_ruecklauf"] == "25,0" and mess[0]["V8_ruecklauf"] == "20,0"
+    assert all(len(r) == len(head) for r in data)
     client = await hass_client()
-    res = await client.get("/api/fbh_smart_balance/export/einstellungen?tage=7")
+    res = await client.get("/api/fbh_smart_balance/export?tage=7")
     assert res.status == 200
     body = (await res.read()).decode("utf-8")
-    assert body.startswith("﻿zeit;typ") and "V13" in body
-    assert "attachment" in res.headers["Content-Disposition"]
+    assert body.startswith("﻿zeit;typ") and "Messung" in body and "V13" in body
+    assert 'filename="fbh_protokoll_7tage.csv"' in res.headers["Content-Disposition"]
 
 
-async def test_measurement_csv(hass: HomeAssistant, cfgdir):
-    _, mgr = await setup(hass)
-    await run(mgr, hass, dt_util.utcnow(), 20)
-    data = rows(cfgdir / "fbh_smart_balance" / "messwerte.csv")
-    assert data[0][:4] == ["zeit", "aussen", "vorlauf", "betrieb"]
-    assert len(data) == 3 and "V16_grad" in data[0]
-
-
-async def test_room_learning(hass: HomeAssistant, cfgdir):
+async def test_manual_position_becomes_target(hass: HomeAssistant, cfgdir):
     _, mgr = await setup(hass)
     mgr.set_soll("thea", 20.0)
-    mgr.apply_room("thea")
-    hass.states.async_set(ROOMS[6]["temp"], "22.0")
-    before = mgr.target(7)
+    mgr.set_valve(7, 315.0)
+    assert mgr.target(7) == 315 and mgr.at_targets("thea")
+
+
+async def test_room_too_warm_steps_one_valve(hass: HomeAssistant, cfgdir):
+    _, mgr = await setup(hass)
+    mgr.set_excluded(12, False)
+    mgr.set_valve(12, 0.0)
+    hass.states.async_set(VALVES[12]["rl"], "25.0")
+    mgr.set_soll("wohnzimmer", 20.0)
+    mgr.apply_room("wohnzimmer")                # V16 auf 270 (Start aus Abgleich), V12/V14 offen
+    set_ist(hass, "wohnzimmer", 22.0)
     t = await run(mgr, hass, dt_util.utcnow(), 24 * 60 + 10)
-    assert mgr.data["room_factor"]["thea"] < 1.0
-    assert mgr.target(7) > before
-    assert mgr.snapshot()["rooms"][6]["status"] == "adjust"
-    assert any(e["typ"] == "Gelernt" for e in mgr.data["log"])
+    assert (mgr.target(12), mgr.target(14), mgr.target(16)) == (0, 270, 270)   # V14 vor V12 (weniger Bedarf)
+    assert mgr.snapshot()["rooms"][0]["status"] == "adjust" and len(logs(mgr, "Empfehlung")) == 1
+    mgr.apply_room("wohnzimmer")
+    t = await run(mgr, hass, t, 24 * 60 + 10)
+    assert (mgr.target(12), mgr.target(14), mgr.target(16)) == (270, 270, 270)
+    mgr.apply_room("wohnzimmer")
+    t = await run(mgr, hass, t, 24 * 60 + 10)
+    assert (mgr.target(12), mgr.target(14), mgr.target(16)) == (270, 270, 292.5)
+    # jetzt zu kalt: am stärksten gedrosseltes wieder auf
+    mgr.apply_room("wohnzimmer")
+    set_ist(hass, "wohnzimmer", 19.0)
+    await run(mgr, hass, t, 24 * 60 + 10)
+    assert (mgr.target(12), mgr.target(14), mgr.target(16)) == (270, 270, 270)
 
 
-async def test_room_ok(hass: HomeAssistant, cfgdir):
+async def test_room_ok_and_limit(hass: HomeAssistant, cfgdir):
     _, mgr = await setup(hass)
     mgr.set_soll("kueche", 21.0)
-    mgr.apply_room("kueche")
+    mgr.set_soll("thea", 23.0)                  # zu kalt, Ventil schon offen
     await run(mgr, hass, dt_util.utcnow(), 24 * 60 + 10)
-    assert mgr.data["room_factor"]["kueche"] == 1.0
-    assert next(r for r in mgr.snapshot()["rooms"] if r["slug"] == "kueche")["status"] == "ok"
+    st = {r["slug"]: r["status"] for r in mgr.snapshot()["rooms"]}
+    assert st["kueche"] == "ok" and st["thea"] == "limit"
+    assert mgr.target(13) == 0 and "Heizkurve" in logs(mgr, "Grenze")[0]["text"]
 
 
-async def test_kennlinie_point_and_assignment(hass: HomeAssistant, cfgdir, freezer):
+async def test_all_rooms_warm_is_heating_curve(hass: HomeAssistant, cfgdir):
     _, mgr = await setup(hass)
-    t0 = dt_util.utcnow()
-    freezer.move_to(t0)
-    t = await run(mgr, hass, t0, 30)
-    freezer.move_to(t)
-    mgr.set_valve(6, 180.0)
-    # V6 reagiert: Rücklauf fällt -> Spreizung größer -> weniger Durchfluss
-    hass.states.async_set(VALVES[6]["rl"], "24.0")
-    t = await run(mgr, hass, t, 45)
-    pts = mgr.data["kennlinie"]["points"]
-    assert len(pts) == 1 and pts[0]["v"] == 6 and round(pts[0]["ratio"], 3) == round(7 / 9, 3)
-    assert not any(e["typ"] == "Auffällig" for e in mgr.data["log"])
-    # Falsche Zuordnung: Änderung an V7, aber S09 reagiert
-    freezer.move_to(t)
-    mgr.set_valve(7, 180.0)
-    hass.states.async_set(VALVES[9]["rl"], "24.5")
-    t = await run(mgr, hass, t, 45)
-    assert any(e["typ"] == "Auffällig" and "S09" in e["text"] for e in mgr.data["log"])
-
-
-async def test_targets_independent_of_weather(hass: HomeAssistant, cfgdir):
-    _, mgr = await setup(hass)
-    mgr.set_soll("wohnzimmer", 21.0)
-    a = mgr.targets("wohnzimmer")
-    hass.states.async_set(DEFAULT_OUTDOOR, "-6.0")
-    assert mgr.targets("wohnzimmer") == a
-    hass.states.async_set(DEFAULT_OUTDOOR, "14.0")
-    assert mgr.targets("wohnzimmer") == a
-
-
-async def test_nocalc_room(hass: HomeAssistant, cfgdir):
-    _, mgr = await setup(hass)
-    mgr.set_soll("diele_og", 20.0)
-    hass.states.async_set(ROOMS[7]["temp"], "23.0")
-    await run(mgr, hass, dt_util.utcnow(), 25 * 60)
-    assert next(r for r in mgr.snapshot()["rooms"] if r["slug"] == "diele_og")["status"] == "nocalc"
-    assert mgr.data["room_factor"]["diele_og"] == 1.0
-    assert not any(e["typ"] == "Gelernt" for e in mgr.data["log"])
-
-
-async def test_common_bias_is_heating_curve(hass: HomeAssistant, cfgdir):
-    _, mgr = await setup(hass)
-    slugs = ["kueche", "badezimmer", "buero_fia", "thea", "bad_elw"]
-    for s in slugs:
-        mgr.set_soll(s, 20.0)
-        mgr.apply_room(s)
-    # alle 1,5 K zu warm, Thea 3 K zu warm
+    for slug in ("kueche", "badezimmer", "buero_fia", "thea"):
+        mgr.set_soll(slug, 20.0)
     for r in ROOMS:
-        hass.states.async_set(r["temp"], "23.0" if r["slug"] == "thea" else "21.5")
+        set_ist(hass, r["slug"], 23.0 if r["slug"] == "thea" else 21.5)
     await run(mgr, hass, dt_util.utcnow(), 24 * 60 + 10)
-    f = mgr.data["room_factor"]
-    assert f["kueche"] == 1.0 and f["badezimmer"] == 1.0
-    assert f["thea"] < 1.0
-    assert sum(1 for e in mgr.data["log"] if e["typ"] == "Hinweis") == 1
+    assert mgr.target(13) == 0 and mgr.target(11) == 0          # 1,5 K gemeinsam: Heizkurve, nicht Ventil
+    assert mgr.target(7) == 270                                  # Thea zusätzlich 1,5 K wärmer: drosseln
+    assert "Heizkurve" in logs(mgr, "Empfehlung")[0]["text"]
 
 
-async def test_check_merge_and_touched(hass: HomeAssistant, cfgdir, freezer):
+async def test_no_common_bias_if_one_room_fits(hass: HomeAssistant, cfgdir):
+    _, mgr = await setup(hass)
+    for slug in ("kueche", "badezimmer", "buero_fia", "thea"):
+        mgr.set_soll(slug, 20.0)
+    for r in ROOMS:
+        set_ist(hass, r["slug"], 20.0 if r["slug"] == "badezimmer" else 21.5)
+    await run(mgr, hass, dt_util.utcnow(), 24 * 60 + 10)
+    assert mgr.target(11) == 0 and mgr.target(13) == 270 and mgr.target(7) == 270
+
+
+async def test_evaluate_now(hass: HomeAssistant, cfgdir):
+    _, mgr = await setup(hass)
+    mgr.set_soll("thea", 20.0)
+    set_ist(hass, "thea", 22.0)
+    mgr.evaluate_room("thea")
+    assert mgr.target(7) == 270 and "Jetzt bewertet" in logs(mgr, "Empfehlung")[0]["text"]
+    with pytest.raises(ValueError):
+        mgr.evaluate_room("thea")               # erst einstellen
+
+
+async def test_closing_point_learned(hass: HomeAssistant, cfgdir, freezer):
     _, mgr = await setup(hass)
     t0 = dt_util.utcnow()
     freezer.move_to(t0)
-    t = await run(mgr, hass, t0, 30)
-    freezer.move_to(t)
-    mgr.set_valve(6, 90.0)
-    mgr.set_valve(7, 180.0)
-    t = await run(mgr, hass, t, 10)
-    freezer.move_to(t)
-    mgr.set_valve(6, 180.0)       # zweite Änderung am selben Ventil: ein Check, a=0, b=180
-    assert [(c["v"], c["a"], c["b"]) for c in mgr.data["checks"]] == [(6, 0.0, 180.0), (7, 0.0, 180.0)]
-    mgr.set_valve(6, 0.0)         # zurück auf Ausgang: Check entfällt
-    assert [c["v"] for c in mgr.data["checks"]] == [7]
-    # nur S06 reagiert, S07 nicht -> kein "Auffällig", weil V6 selbst gedreht wurde
-    hass.states.async_set(VALVES[6]["rl"], "24.0")
-    await run(mgr, hass, t, 60)
-    assert not any(e["typ"] == "Auffällig" for e in mgr.data["log"])
+    t = await run(mgr, hass, t0, 30, freezer=freezer)
+    mgr.set_soll("thea", 20.0)
+    mgr.set_valve(7, 292.5)                     # soll drosseln
+    hass.states.async_set(VALVES[7]["rl"], "20.0")   # Rücklauf fällt auf Verteilertemperatur: zu
+    t = await run(mgr, hass, t, 60, freezer=freezer)
+    assert mgr.close_at(7) == 292.5 and mgr.target(7) == 270
+    assert "schon zu" in logs(mgr, "Schließpunkt")[0]["text"]
+    snap = {x["id"]: x for x in mgr.snapshot()["valves"]}
+    assert snap[7]["state"] == "zu" and snap[7]["move_txt"] == "0 U + 22,5° aufdrehen"
+    assert snap[13]["state"] == "offen"
+    # zurückgedreht, Wasser kommt wieder: kein neuer Eintrag
+    mgr.set_valve(7, 270.0)
+    hass.states.async_set(VALVES[7]["rl"], "24.0")
+    await run(mgr, hass, t, 70, freezer=freezer)
+    assert len(logs(mgr, "Schließpunkt")) == 1 and mgr.close_at(7) == 292.5
+    assert {x["id"]: x for x in mgr.snapshot()["valves"]}[7]["state"] == "gedrosselt"
 
 
-async def test_refit_every_fifth_point(hass: HomeAssistant, cfgdir):
-    from custom_components.fbh_smart_balance.model import flow_fraction
+async def test_believed_closed_but_flowing(hass: HomeAssistant, cfgdir, freezer):
     _, mgr = await setup(hass)
-    kl = mgr.data["kennlinie"]
-    pairs = [(0, 90), (90, 180), (180, 270), (45, 135), (0, 225)]
-    for i, (a, b) in enumerate(pairs):
-        kl["points"].append({"v": 6, "a": a, "b": b, "ratio": flow_fraction(b, 2.0, 405) / flow_fraction(a, 2.0, 405)})
-        mgr._refit()
-        assert kl["fitted"] is (i == 4)
-    assert mgr.settings["k_range"] == 405 and abs(mgr.settings["k_exp"] - 2.0) < 0.11
+    t0 = dt_util.utcnow()
+    freezer.move_to(t0)
+    t = await run(mgr, hass, t0, 30, freezer=freezer)
+    mgr.set_valve(7, 360.0)                     # Annahme: zu. Rücklauf bleibt aber warm
+    await run(mgr, hass, t, 70, freezer=freezer)
+    assert mgr.close_at(7) == 382.5 and mgr.target(7) == 382.5
+    assert "lässt bei 1 U + 0° noch durch" in logs(mgr, "Schließpunkt")[0]["text"]
 
 
-async def test_note_sanitized(hass: HomeAssistant, cfgdir):
+async def test_assignment_check(hass: HomeAssistant, cfgdir, freezer):
     _, mgr = await setup(hass)
-    mgr.add_note("=SUMME(A1)\nzweite; Zeile")
-    await hass.async_block_till_done()
-    data = rows(cfgdir / "fbh_smart_balance" / "einstellungen.csv")
-    assert data[-1][-1] == "'=SUMME(A1) zweite, Zeile" and len(data[-1]) == len(SETTINGS_HEADER)
+    t0 = dt_util.utcnow()
+    freezer.move_to(t0)
+    t = await run(mgr, hass, t0, 30, freezer=freezer)
+    mgr.set_valve(13, 450.0)
+    hass.states.async_set(VALVES[11]["rl"], "24.0")      # Bad schwankt um 1 K: kein Alarm
+    t = await run(mgr, hass, t, 45, freezer=freezer)
+    assert not logs(mgr, "Auffällig")
+    mgr.set_valve(5, 450.0)
+    hass.states.async_set(VALVES[9]["rl"], "21.0")       # fremder Rücklauf fällt 4 K
+    await run(mgr, hass, t, 45, freezer=freezer)
+    assert "S09" in logs(mgr, "Auffällig")[0]["text"]
+
+
+async def test_open_but_cold_is_flagged_not_learned(hass: HomeAssistant, cfgdir, freezer):
+    _, mgr = await setup(hass)
+    t0 = dt_util.utcnow()
+    freezer.move_to(t0)
+    t = await run(mgr, hass, t0, 30, freezer=freezer)
+    mgr.set_excluded(12, False)
+    mgr.set_valve(12, 0.0)                      # in der App offen, Rücklauf bleibt kalt
+    await run(mgr, hass, t, 70, freezer=freezer)
+    assert mgr.close_at(12) == 360 and "Kein Durchfluss" in logs(mgr, "Auffällig")[0]["text"]

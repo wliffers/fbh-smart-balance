@@ -1,6 +1,7 @@
-"""State, sampling, learning and logging for FBH Smart Balance."""
+"""State, sampling, step logic and logging for FBH Smart Balance."""
 from __future__ import annotations
 
+import asyncio
 from collections import deque
 import csv
 from datetime import datetime, timedelta
@@ -9,53 +10,57 @@ import logging
 import math
 import os
 from statistics import mean, median
-from typing import Any, Callable
+from typing import Any
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    AMB_DEFAULT,
+    CLOSE_SEED,
     CONF_HEATING,
     CONF_OUTDOOR,
     CONF_VL,
     DATA_LOG_MINUTES,
+    DEFAULT_CLOSE,
     DEFAULT_SETTINGS,
     DOMAIN,
-    FILE_DATA,
+    EVENT_HEADER,
     FILE_DIR,
-    FILE_SETTINGS,
+    FILE_LOG,
     LOG_KEEP,
+    OPEN_MAX,
     ROOM_BY_SLUG,
     ROOMS,
     SAMPLE_MINUTES,
-    SETTINGS_HEADER,
+    SPREAD_OFFSET_SEED,
     STEP_DEG,
     VALVES,
     VERSION,
 )
 from .model import (
-    FIT_EVERY,
-    MIN_POINTS,
-    fit_characteristic,
-    flow_fraction,
+    closure_fraction,
+    common_bias,
     fmt_u,
-    learn_room_factor,
-    room_targets,
+    pick_valve,
     round_step,
+    start_position,
+    step_closer,
+    step_open,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
 STORE_VERSION = 1
-CHECK_BEFORE_MIN = 30      # Mittelwert vor der Änderung
+CHECK_BEFORE_MIN = 30      # Mittelwert vor einer Änderung
 CHECK_AFTER_FROM = 20      # Auswertefenster nach der Änderung (Minuten)
 CHECK_AFTER_TO = 40
-OWN_MIN_K = 0.3            # so stark muss der geänderte Kreis reagieren
-OTHER_MIN_K = 0.5          # so stark muss ein fremder Kreis reagieren, um aufzufallen
-VL_MAX_DRIFT = 1.5         # K, sonst kein Kennlinien-Punkt
-BIAS_MIN_ROOMS = 4         # ab so vielen Räumen mit Soll wird eine gemeinsame Abweichung erkannt
-BIAS_SHARE = 0.6           # Anteil Räume mit gleicher Richtung -> Heizkurve statt Ventile
+OWN_MIN_K = 0.3            # so wenig reagiert der eigene Rücklauf
+OTHER_MIN_K = 1.5          # so stark muss ein fremder Rücklauf reagieren, um aufzufallen
+SETTLE_MIN = 40            # so lange nach dem Drehen wird der Zustand nicht bewertet
+CLOSED_F = 0.7             # ab diesem Anteil gilt ein Kreis als zu
+OPEN_F = 0.35              # darunter fließt sicher noch Wasser
 
 
 def _de(value: Any, digits: int = 1) -> str:
@@ -67,10 +72,6 @@ def _de(value: Any, digits: int = 1) -> str:
             return ""
         return f"{value:.{digits}f}".replace(".", ",")
     return str(value)
-
-
-def _deg_txt(value: float) -> str:
-    return f"{value:.1f}".rstrip("0").rstrip(".").replace(".", ",") + "°"
 
 
 class Manager:
@@ -85,8 +86,7 @@ class Manager:
         self._samples = 0
         self._csv_pending: list[tuple[str, list[str], list[str]]] = []
         self._csv_busy = False
-        self._last_change: dict[int, datetime] = {}
-        self.on_change: Callable[[], None] | None = None
+        self._soll_pending: dict[str, float | None] = {}
 
     # ------------------------------------------------------------------ setup
 
@@ -97,38 +97,61 @@ class Manager:
         settings = data.setdefault("settings", {})
         for key, val in DEFAULT_SETTINGS.items():
             settings.setdefault(key, list(val) if isinstance(val, list) else val)
+        for old in ("k_exp", "k_range", "ref_outdoor"):
+            settings.pop(old, None)
+        for old in ("kennlinie", "room_factor", "bias_hint"):
+            data.pop(old, None)
+        close = data.setdefault("close_at", {})
+        for v in VALVES:
+            close.setdefault(str(v), CLOSE_SEED.get(v))
         valves = data.setdefault("valves", {})
         for v in VALVES:
             default = settings["travel_deg"] if v in DEFAULT_SETTINGS["excluded"] else 0.0
             valves.setdefault(str(v), default)
-        data.setdefault("soll", {r["slug"]: None for r in ROOMS})
-        data.setdefault("room_factor", {r["slug"]: 1.0 for r in ROOMS})
+        if "target" not in data:
+            if first:
+                # Neuinstallation: Startstellung aus dem Abgleich
+                data["target"] = {
+                    str(v): (valves[str(v)] if v in settings["excluded"] else
+                             start_position(c["q"], settings["q_open"], close[str(v)] or DEFAULT_CLOSE))
+                    for v, c in VALVES.items()
+                }
+            else:
+                # Update von 0.2: was eingestellt ist, bleibt
+                data["target"] = {str(v): float(valves[str(v)]) for v in VALVES}
+        offs = data.setdefault("offs", {})
+        for v in VALVES:
+            offs.setdefault(str(v), SPREAD_OFFSET_SEED.get(v, 0.0))
+        data.setdefault("amb", AMB_DEFAULT)
+        data.setdefault("changed", {})
+        data.setdefault("chk", {})
+        data.setdefault("fstate", {})
+        data.setdefault("soll", {})
         for r in ROOMS:
             data["soll"].setdefault(r["slug"], None)
-            data["room_factor"].setdefault(r["slug"], 1.0)
         data.setdefault("phases", {})
-        data.setdefault("kennlinie", {"points": [], "fitted": False, "rms": None})
         data.setdefault("checks", [])
         data.setdefault("log", [])
         data.setdefault("room_status", {})
-        data.setdefault("bias_hint", None)
+        updated = data.get("version") not in (None, VERSION)
+        data["version"] = VERSION
         self.data = data
         if first:
+            self.log("System", None, "Eingerichtet. Startstellungen aus dem Abgleich, V8 und V12 bewusst zu.")
+        elif updated or "target_init" not in data:
             self.log(
                 "System", None,
-                "Eingerichtet. Startwerte aus dem Abgleich, Stellweg 1 U + 270°, V8 und V12 bewusst zu.",
+                f"Version {VERSION}: Empfehlungen jetzt in Schritten von 22,5° ab 0 U + 270°, "
+                f"Schließpunkt je Ventil wird gemessen. Aktuelle Stellungen übernommen.",
             )
+        data["target_init"] = True
 
     def _save(self) -> None:
         self._store.async_delay_save(lambda: self.data, 5)
 
     async def async_save_now(self) -> None:
+        self._flush_soll()
         await self._store.async_save(self.data)
-
-    def _changed(self) -> None:
-        self._save()
-        if self.on_change:
-            self.on_change()
 
     # ---------------------------------------------------------------- readers
 
@@ -174,6 +197,9 @@ class Manager:
     def pos(self, v: int) -> float:
         return float(self.data["valves"][str(v)])
 
+    def close_at(self, v: int) -> float:
+        return float(self.data["close_at"].get(str(v)) or DEFAULT_CLOSE)
+
     @property
     def settings(self) -> dict[str, Any]:
         return self.data["settings"]
@@ -181,23 +207,15 @@ class Manager:
     def excluded(self) -> set[int]:
         return {int(v) for v in self.settings["excluded"]}
 
-    def targets(self, slug: str) -> dict[int, float | None]:
-        room = ROOM_BY_SLUG[slug]
-        return room_targets(
-            room["valves"],
-            {v: VALVES[v]["q"] for v in VALVES},
-            self.excluded(),
-            self.data["soll"].get(slug),
-            float(self.settings["ref_outdoor"]),
-            float(self.data["room_factor"].get(slug, 1.0)),
-            self.settings,
-        )
-
     def target(self, v: int) -> float | None:
-        return self.targets(VALVES[v]["room"])[v]
+        if v in self.excluded():
+            return None
+        return float(self.data["target"][str(v)])
+
+    def targets(self, slug: str) -> dict[int, float | None]:
+        return {v: self.target(v) for v in ROOM_BY_SLUG[slug]["valves"]}
 
     def has_calc(self, slug: str) -> bool:
-        """Room has at least one valve with a recommendation."""
         return any(t is not None for t in self.targets(slug).values())
 
     def at_targets(self, slug: str) -> bool:
@@ -206,41 +224,53 @@ class Manager:
                 return False
         return True
 
+    def _pos_label(self, v: int, deg: float) -> str:
+        return f"{fmt_u(deg)} (zu)" if deg >= self.close_at(v) else fmt_u(deg)
+
+    def _reco(self, slug: str) -> str:
+        return " / ".join(
+            f"V{v} {self._pos_label(v, t) if t is not None else '–'}" for v, t in self.targets(slug).items()
+        )
+
     # ------------------------------------------------------------------- log
 
-    def log(self, typ: str, slug: str | None, text: str, csv_fields: dict[str, Any] | None = None) -> None:
-        """Log to memory (for the panel) and to the settings CSV."""
+    def _header(self) -> list[str]:
+        head = list(EVENT_HEADER) + ["aussen", "vorlauf", "betrieb"]
+        for r in ROOMS:
+            head += [f"{r['slug']}_ist", f"{r['slug']}_soll"]
+        for v in VALVES:
+            head += [f"V{v}_ruecklauf", f"V{v}_spreizung", f"V{v}_grad", f"V{v}_ziel"]
+        return head
+
+    def _snapshot_cols(self) -> list[str]:
+        row = [_de(self.outdoor()), _de(self.vl()), self._text(self.cfg.get(CONF_HEATING))]
+        for r in ROOMS:
+            row += [_de(self.ist(r["slug"])), _de(self.data["soll"].get(r["slug"]))]
+        for v in VALVES:
+            row += [_de(self.rl(v)), _de(self.spread(v)), _de(self.pos(v)), _de(self.target(v))]
+        return row
+
+    def log(self, typ: str, slug: str | None, text: str, valve: int | None = None,
+            before: str = "", after: str = "", reco: str = "") -> None:
+        """One line in the protocol (memory for the panel + CSV with a full snapshot)."""
+        if typ != "Soll":
+            self._flush_soll()
         now = dt_util.utcnow()
         text = " ".join(str(text).split())
         room_name = ROOM_BY_SLUG[slug]["name"] if slug else ""
-        entry = {"t": now.isoformat(), "typ": typ, "raum": room_name, "text": text}
-        log = self.data.setdefault("log", [])
-        log.append(entry)
-        if len(log) > LOG_KEEP:
-            del log[: len(log) - LOG_KEEP]
-        self.hass.bus.async_fire(f"{DOMAIN}_event", entry)
-        fields = {k: "" for k in SETTINGS_HEADER}
-        fields.update(
-            zeit=dt_util.as_local(now).strftime("%Y-%m-%d %H:%M:%S"),
-            typ=typ,
-            raum=room_name,
-            aussen=_de(self.outdoor()),
-            vorlauf=_de(self.vl()),
-            betrieb=self._text(self.cfg.get(CONF_HEATING)),
-            text=("'" + text if text[:1] in "=+-@" else text).replace(";", ","),
-        )
-        if slug:
-            fields["soll"] = _de(self.data["soll"].get(slug))
-            fields["ist"] = _de(self.ist(slug))
-        if csv_fields:
-            fields.update({k: v for k, v in csv_fields.items() if k in fields})
-        self._csv(FILE_SETTINGS, SETTINGS_HEADER, [fields[k] for k in SETTINGS_HEADER])
-
-    def _path(self, name: str) -> str:
-        return self.hass.config.path(FILE_DIR, name)
-
-    def _csv(self, name: str, header: list[str], row: list[str]) -> None:
-        self._csv_pending.append((self._path(name), header, row))
+        if typ != "Messung":
+            entry = {"t": now.isoformat(), "typ": typ, "raum": room_name, "text": text}
+            log = self.data.setdefault("log", [])
+            log.append(entry)
+            if len(log) > LOG_KEEP:
+                del log[: len(log) - LOG_KEEP]
+            self.hass.bus.async_fire(f"{DOMAIN}_event", entry)
+        safe = ("'" + text if text[:1] in "=+-@" else text).replace(";", ",")
+        row = [
+            dt_util.as_local(now).strftime("%Y-%m-%d %H:%M:%S"), typ, room_name,
+            f"V{valve}" if valve else "", safe, before, after, reco.replace(";", ","),
+        ] + self._snapshot_cols()
+        self._csv_pending.append((self.hass.config.path(FILE_DIR, FILE_LOG), self._header(), row))
         if not self._csv_busy:
             self._csv_busy = True
             self.hass.async_create_task(self._csv_flush(), name=f"{DOMAIN}_csv")
@@ -253,17 +283,37 @@ class Manager:
         finally:
             self._csv_busy = False
 
-    async def async_export(self, which: str, days: int | None) -> bytes:
-        """CSV content for download, optionally limited to the last n days."""
-        name = FILE_SETTINGS if which == "einstellungen" else FILE_DATA
+    async def async_export(self, days: int | None) -> bytes:
+        """The one protocol file, optionally limited to the last n days."""
+        self._flush_soll()
+        while self._csv_busy:
+            await asyncio.sleep(0.05)
         since = None
         if days:
             since = (dt_util.as_local(dt_util.utcnow()) - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
-        return await self.hass.async_add_executor_job(_read_filtered, self._path(name), since)
+        return await self.hass.async_add_executor_job(
+            _read_filtered, self.hass.config.path(FILE_DIR, FILE_LOG), since
+        )
+
+    def _flush_soll(self) -> None:
+        """Write one line per room for a finished series of +/- taps."""
+        pending, self._soll_pending = self._soll_pending, {}
+        for slug, old in pending.items():
+            new = self.data["soll"].get(slug)
+            if new == old:
+                continue
+            self.log(
+                "Soll", slug,
+                f"Wunschtemperatur {_de(old) or '–'} → {_de(new) or '–'} °C",
+                before=f"{_de(old)} °C" if old is not None else "",
+                after=f"{_de(new)} °C" if new is not None else "",
+                reco=self._reco(slug),
+            )
 
     # ---------------------------------------------------------------- actions
 
     def set_valve(self, v: int, deg: float, quiet: bool = False) -> None:
+        """The user reports the position of a valve. A manual position becomes the new target."""
         if v not in VALVES:
             raise ValueError(f"Unbekanntes Ventil {v}")
         deg = min(max(round_step(deg), 0.0), float(self.settings["travel_deg"]))
@@ -273,38 +323,33 @@ class Manager:
         slug = VALVES[v]["room"]
         target = self.target(v)
         self.data["valves"][str(v)] = deg
-        self._start_check(v, old, deg)
-        self._last_change[v] = dt_util.utcnow()
+        now = dt_util.utcnow()
+        self._start_check(v, old, deg, now)
+        self.data["changed"][str(v)] = now.isoformat()
+        self.data["fstate"].pop(str(v), None)
         self._reset_phase(slug)
         if target is None:
-            note = "bewusst zu" if v in self.excluded() else "ohne Empfehlung"
+            note = "bewusst zu, ohne Empfehlung"
         elif target == deg:
             note = "wie empfohlen"
         else:
-            note = f"empfohlen {fmt_u(target)}"
+            note = f"empfohlen war {self._pos_label(v, target)}, eigene Stellung übernommen"
+            self.data["target"][str(v)] = deg
         self.log(
-            "Ventil", slug,
-            f"V{v}: {fmt_u(old)} → {fmt_u(deg)} ({note})",
-            {
-                "ventil": f"V{v}", "schild": VALVES[v]["schild"],
-                "vorher_grad": _de(old), "nachher_grad": _de(deg),
-                "vorher": fmt_u(old), "nachher": fmt_u(deg),
-                "empfohlen_grad": _de(target), "empfohlen": fmt_u(target) if target is not None else "",
-                "wie_empfohlen": "" if target is None else ("ja" if target == deg else "nein"),
-                "ruecklauf": _de(self.rl(v)), "spreizung": _de(self.spread(v)),
-            },
+            "Ventil", slug, f"V{v}: {fmt_u(old)} → {self._pos_label(v, deg)} ({note})", valve=v,
+            before=_de(old), after=_de(deg), reco=_de(target),
         )
         if not quiet:
-            self._changed()
+            self._save()
 
     def apply_room(self, slug: str) -> None:
-        """User set all valves of the room as recommended."""
+        """All valves of the room were set as recommended."""
         if slug not in ROOM_BY_SLUG:
             raise ValueError(f"Unbekannter Raum {slug}")
         for v, t in self.targets(slug).items():
             if t is not None:
                 self.set_valve(v, t, quiet=True)
-        self._changed()
+        self._save()
 
     def set_soll(self, slug: str, value: float | None) -> None:
         if slug not in ROOM_BY_SLUG:
@@ -314,17 +359,24 @@ class Manager:
         old = self.data["soll"].get(slug)
         if old == value:
             return
+        self._soll_pending.setdefault(slug, old)
         self.data["soll"][slug] = value
         self._reset_phase(slug)
-        tg = self.targets(slug)
-        reco = " / ".join(f"V{v} {fmt_u(t) if t is not None else '–'}" for v, t in tg.items())
-        self.log(
-            "Soll", slug,
-            f"Wunschtemperatur {_de(old) or '–'} → {_de(value) or '–'} °C. Empfehlung: {reco}",
-            {"vorher": f"{_de(old)} °C" if old is not None else "", "nachher": f"{_de(value)} °C" if value is not None else "",
-             "empfohlen": reco},
-        )
-        self._changed()
+        self._save()
+
+    def evaluate_room(self, slug: str) -> None:
+        """'Jetzt bewerten': one step from the current room temperature, without waiting for a phase."""
+        if slug not in ROOM_BY_SLUG:
+            raise ValueError(f"Unbekannter Raum {slug}")
+        soll, ist = self.data["soll"].get(slug), self.ist(slug)
+        if soll is None or ist is None:
+            raise ValueError("Wunschtemperatur oder Raumtemperatur fehlt")
+        if not self.at_targets(slug):
+            raise ValueError("Erst die angezeigten Ventile einstellen")
+        self._flush_soll()
+        self._reset_phase(slug)
+        self._decide(slug, soll, ist, self._bias(), "Jetzt bewertet")
+        self._save()
 
     def set_excluded(self, v: int, flag: bool) -> None:
         if v not in VALVES:
@@ -334,11 +386,11 @@ class Manager:
             return
         ex = ex | {v} if flag else ex - {v}
         self.settings["excluded"] = sorted(ex)
+        self.data["target"][str(v)] = self.pos(v)
         slug = VALVES[v]["room"]
         self._reset_phase(slug)
-        self.log("Einstellung", slug, f"V{v} {'bewusst zu' if flag else 'wieder in der Berechnung'}",
-                 {"ventil": f"V{v}", "schild": VALVES[v]["schild"]})
-        self._changed()
+        self.log("Einstellung", slug, f"V{v} {'bewusst zu' if flag else 'wieder in der Berechnung'}", valve=v)
+        self._save()
 
     def set_settings(self, values: dict[str, Any]) -> None:
         allowed = {"travel_deg": (180.0, 1440.0), "tolerance": (0.1, 1.5), "phase_hours": (6.0, 168.0)}
@@ -354,46 +406,31 @@ class Manager:
                 changes.append(f"{key}: {self.settings.get(key)} → {val}")
                 self.settings[key] = val
         if changes:
-            self.log("Einstellung", None, "; ".join(changes))
-            self._changed()
+            self.log("Einstellung", None, ", ".join(changes))
+            self._save()
 
     def reset_learning(self) -> None:
-        self.data["room_factor"] = {r["slug"]: 1.0 for r in ROOMS}
-        self.data["kennlinie"] = {"points": [], "fitted": False, "rms": None}
-        self.settings["k_exp"] = DEFAULT_SETTINGS["k_exp"]
-        self.settings["k_range"] = DEFAULT_SETTINGS["k_range"]
-        for r in ROOMS:
-            self._reset_phase(r["slug"])
-        self.log("System", None, "Gelerntes zurückgesetzt (Raumfaktoren und Kennlinie).")
-        self._changed()
+        self.data["close_at"] = {str(v): CLOSE_SEED.get(v) for v in VALVES}
+        self.data["offs"] = {str(v): SPREAD_OFFSET_SEED.get(v, 0.0) for v in VALVES}
+        self.data["amb"] = AMB_DEFAULT
+        self.data["chk"] = {}
+        self.data["fstate"] = {}
+        self.log("System", None, "Gelerntes zurückgesetzt (Schließpunkte und Vergleichswerte).")
+        self._save()
 
     def add_note(self, text: str) -> None:
         text = text.strip()[:300]
         if text:
             self.log("Notiz", None, text)
-            self._changed()
+            self._save()
 
-    # -------------------------------------------------------------- sampling
-
-    async def async_sample(self, now: datetime | None = None) -> None:
-        now = now or dt_util.utcnow()
-        heating = self._heating()
-        self._buffer.append({"t": now, "heating": heating, "vl": self.vl(), "rl": {v: self.rl(v) for v in VALVES}})
-        self._process_checks(now)
-        out = self.outdoor()
-        for room in ROOMS:
-            self._sample_room(room["slug"], now, heating, out)
-        self._samples += 1
-        if self._samples % max(1, DATA_LOG_MINUTES // SAMPLE_MINUTES) == 0:
-            self._write_data(now)
-        self._changed()
+    # ------------------------------------------------------------- room logic
 
     def _reset_phase(self, slug: str) -> None:
         self.data["phases"].pop(slug, None)
 
     def _bias(self) -> float:
-        """Common deviation of all rooms (heating curve too high/low), 0 if none detected."""
-        tol = self.settings["tolerance"]
+        """Deviation shared by all rooms (heating curve), 0 if none."""
         devs = []
         for r in ROOMS:
             soll = self.data["soll"].get(r["slug"])
@@ -403,13 +440,43 @@ class Manager:
             ist = ph["ist"] / ph["n"] if ph and ph["n"] else self.ist(r["slug"])
             if ist is not None:
                 devs.append(ist - soll)
-        if len(devs) < BIAS_MIN_ROOMS:
-            return 0.0
-        warm = sum(1 for d in devs if d > tol)
-        cold = sum(1 for d in devs if d < -tol)
-        if max(warm, cold) / len(devs) < BIAS_SHARE:
-            return 0.0
-        return median(devs)
+        return common_bias(devs, self.settings["tolerance"])
+
+    def _decide(self, slug: str, soll: float, ist: float, bias: float, source: str) -> None:
+        """One step for the room: throttle one valve, open one valve, or leave it."""
+        status = self.data["room_status"]
+        tol = self.settings["tolerance"]
+        diff = ist - soll - bias
+        extra = f", gemeinsame Abweichung {_de(bias)} K (Heizkurve) herausgerechnet" if bias else ""
+        if abs(diff) <= tol:
+            if status.get(slug) != "ok" or source != "Messphase":
+                self.log("Messphase", slug, f"{source}: passt. {_de(ist)} °C bei Soll {_de(soll)} °C{extra}.")
+            status[slug] = "ok"
+            return
+        direction = 1 if diff > 0 else -1
+        cand = {
+            v: (self.pos(v), self.close_at(v), VALVES[v]["q"] or 0.0)
+            for v, t in self.targets(slug).items() if t is not None
+        }
+        v = pick_valve(cand, direction)
+        word = "warm" if direction > 0 else "kalt"
+        if v is None:
+            end = "alle Ventile sind schon zu" if direction > 0 else "alle Ventile sind schon offen"
+            hint = "" if direction > 0 else " Dann hilft nur mehr Vorlauf (Heizkurve)."
+            self.log("Grenze", slug,
+                     f"{source}: {_de(abs(diff))} K zu {word}, aber {end}.{hint}{extra}")
+            status[slug] = "limit"
+            return
+        old = self.pos(v)
+        new = step_closer(old, self.close_at(v)) if direction > 0 else step_open(old, self.close_at(v))
+        self.data["target"][str(v)] = new
+        self.log(
+            "Empfehlung", slug,
+            f"{source}: {_de(ist)} °C statt {_de(soll)} °C, {_de(abs(diff))} K zu {word}{extra}. "
+            f"V{v}: {fmt_u(old)} → {self._pos_label(v, new)}",
+            valve=v, before=_de(old), reco=_de(new),
+        )
+        status[slug] = "adjust"
 
     def _sample_room(self, slug: str, now: datetime, heating: bool, out: float | None) -> None:
         soll = self.data["soll"].get(slug)
@@ -427,14 +494,11 @@ class Manager:
             self._reset_phase(slug)
             return
         ist = self.ist(slug)
-        ph = self.data["phases"].setdefault(
-            slug, {"start": now.isoformat(), "n": 0, "ist": 0.0, "out": 0.0}
-        )
-        if heating and ist is not None and out is not None:
+        ph = self.data["phases"].setdefault(slug, {"start": now.isoformat(), "n": 0, "ist": 0.0})
+        if heating and ist is not None:
             ph["n"] += 1
             ph["ist"] += ist
-            ph["out"] += out
-        if status.get(slug) not in ("ok", "measuring"):
+        if status.get(slug) not in ("ok", "measuring", "limit"):
             status[slug] = "measuring"
         start = dt_util.parse_datetime(ph["start"]) or now
         hours = (now - start).total_seconds() / 3600
@@ -442,45 +506,11 @@ class Manager:
         if hours < self.settings["phase_hours"] or heat_hours < self.settings["phase_heating_hours"]:
             return
         mean_ist = ph["ist"] / ph["n"]
-        mean_out = ph["out"] / ph["n"]
         bias = self._bias()
         self._reset_phase(slug)
-        if bias:
-            last = dt_util.parse_datetime(self.data.get("bias_hint") or "")
-            if last is None or now - last > timedelta(hours=24):
-                self.data["bias_hint"] = now.isoformat()
-                self.log(
-                    "Hinweis", None,
-                    f"Die meisten Räume sind im Mittel {_de(abs(bias))} K zu {'warm' if bias > 0 else 'kalt'}. "
-                    f"Das ist Sache der Heizkurve, nicht der Ventile. Die Ventil-Empfehlungen gleichen nur "
-                    f"die Unterschiede zwischen den Räumen aus.",
-                )
-        diff = mean_ist - soll - bias
-        if abs(diff) <= self.settings["tolerance"]:
-            if status.get(slug) != "ok":
-                extra = f", gemeinsame Abweichung {_de(bias)} K herausgerechnet" if bias else ""
-                self.log("Messphase", slug,
-                         f"Passt: im Mittel {_de(mean_ist)} °C bei Soll {_de(soll)} °C (Außen {_de(mean_out)} °C{extra}).")
-            status[slug] = "ok"
-            return
-        old = float(self.data["room_factor"].get(slug, 1.0))
-        new = learn_room_factor(old, soll, mean_ist - bias, mean_out)
-        if new is None:
-            self.log("Messphase", slug,
-                     f"Abweichung {_de(diff)} K, aber zu warm draußen zum Lernen (Außen {_de(mean_out)} °C).")
-            status[slug] = "measuring"
-            return
-        self.data["room_factor"][slug] = round(new, 3)
-        tg = self.targets(slug)
-        reco = " / ".join(f"V{v} {fmt_u(t) if t is not None else '–'}" for v, t in tg.items())
-        extra = f" (gemeinsame Abweichung {_de(bias)} K herausgerechnet)" if bias else ""
-        self.log(
-            "Gelernt", slug,
-            f"Im Mittel {_de(mean_ist)} °C statt {_de(soll)} °C{extra}. "
-            f"Raumfaktor {old:.2f} → {new:.2f}. Neu: {reco}",
-            {"empfohlen": reco},
-        )
-        status[slug] = "adjust" if not self.at_targets(slug) else "measuring"
+        self._decide(slug, soll, mean_ist, bias, "Messphase")
+
+    # ------------------------------------------------------- valve monitoring
 
     def _window(self, start: datetime, end: datetime) -> list[dict[str, Any]]:
         return [s for s in self._buffer if start <= s["t"] <= end]
@@ -490,11 +520,84 @@ class Manager:
         vals = [x for x in values if x is not None]
         return mean(vals) if vals else None
 
-    def _start_check(self, v: int, old: float, new: float) -> None:
-        now = dt_util.utcnow()
+    def _stable(self, v: int, now: datetime, minutes: int) -> bool:
+        t = dt_util.parse_datetime(self.data["changed"].get(str(v)) or "")
+        return t is None or now - t >= timedelta(minutes=minutes)
+
+    def _measure_states(self, now: datetime) -> None:
+        """Is each valve open, throttled or closed? Learns the closing point per valve."""
+        win = self._window(now - timedelta(minutes=20), now)
+        if len(win) < 3 or not all(s["heating"] for s in win):
+            return
+        vl = self._mean([s["vl"] for s in win])
+        if vl is None:
+            return
+        rl = {v: self._mean([s["rl"][v] for s in win]) for v in VALVES}
+        sp = {v: vl - r for v, r in rl.items() if r is not None}
+        offs = self.data["offs"]
+        ref = [v for v in sp if self.pos(v) <= OPEN_MAX and self._stable(v, now, SETTLE_MIN)]
+        if len(ref) < 3:
+            return
+        med = median(sp[v] - offs[str(v)] for v in ref)
+        amb = float(self.data["amb"])
+        for v in sp:
+            if not self._stable(v, now, SETTLE_MIN):
+                continue
+            key = str(v)
+            pos = self.pos(v)
+            if pos >= 450 and self._stable(v, now, 90) and sp[v] - (med + offs[key]) >= 3.0:
+                amb += 0.1 * (rl[v] - amb)
+                self.data["amb"] = round(amb, 2)
+            f = closure_fraction(sp[v], med + offs[key], vl - amb)
+            if f is None:
+                continue
+            self.data["fstate"][key] = round(f, 2)
+            if pos <= OPEN_MAX and f < 0.5 and self._stable(v, now, 180):
+                offs[key] = round(offs[key] + 0.05 * (sp[v] - med - offs[key]), 3)
+            mark = self.data["changed"].get(key) or "start"
+            if self.data["chk"].get(key) == mark:
+                continue
+            slug = VALVES[v]["room"]
+            believed_closed = pos >= self.close_at(v)
+            if f >= CLOSED_F and pos <= OPEN_MAX:
+                self.data["chk"][key] = mark
+                self.log("Auffällig", slug,
+                         f"V{v} steht auf {fmt_u(pos)}, der Rücklauf ist aber kalt ({_de(rl[v])} °C). "
+                         f"Kein Durchfluss? Stellung prüfen.", valve=v)
+            elif f >= CLOSED_F and not believed_closed:
+                self.data["close_at"][key] = pos
+                self.data["chk"][key] = mark
+                if v not in self.excluded() and abs(self.data["target"][key] - pos) < STEP_DEG / 2 and pos > 0:
+                    new = step_open(pos, pos)
+                    self.data["target"][key] = new
+                    self._reset_phase(slug)
+                    self.log("Schließpunkt", slug,
+                             f"V{v} ist bei {fmt_u(pos)} schon zu (Rücklauf {_de(rl[v])} °C). "
+                             f"Gemerkt. Bitte zurück auf {fmt_u(new)}.",
+                             valve=v, before=_de(pos), reco=_de(new))
+                else:
+                    self.log("Schließpunkt", slug,
+                             f"V{v} ist bei {fmt_u(pos)} zu (Rücklauf {_de(rl[v])} °C). Gemerkt.", valve=v)
+            elif f < OPEN_F and believed_closed and self._stable(v, now, 60):
+                new_close = min(pos + STEP_DEG, float(self.settings["travel_deg"]))
+                self.data["close_at"][key] = new_close
+                self.data["chk"][key] = mark
+                if v not in self.excluded() and abs(self.data["target"][key] - pos) < STEP_DEG / 2:
+                    self.data["target"][key] = new_close
+                    self._reset_phase(slug)
+                    self.log("Schließpunkt", slug,
+                             f"V{v} lässt bei {fmt_u(pos)} noch durch (Rücklauf {_de(rl[v])} °C). "
+                             f"Zum Schließen weiter auf {fmt_u(new_close)}.",
+                             valve=v, before=_de(pos), reco=_de(new_close))
+                else:
+                    self.log("Schließpunkt", slug,
+                             f"V{v} lässt bei {fmt_u(pos)} noch durch (Rücklauf {_de(rl[v])} °C).", valve=v)
+            elif self._stable(v, now, 60):
+                self.data["chk"][key] = mark
+
+    def _start_check(self, v: int, old: float, new: float, now: datetime) -> None:
         for chk in self.data["checks"]:
             if int(chk["v"]) == v:
-                # noch nicht ausgewertet: Ausgangszustand behalten, neues Ziel und neue Wartezeit
                 chk["b"], chk["t"] = new, now.isoformat()
                 if chk["a"] == new:
                     self.data["checks"].remove(chk)
@@ -506,7 +609,6 @@ class Manager:
             {
                 "v": v, "t": now.isoformat(), "a": old, "b": new,
                 "rl": {str(x): self._mean([s["rl"][x] for s in before]) for x in VALVES},
-                "vl": self._mean([s["vl"] for s in before]),
                 "heat": sum(1 for s in before if s["heating"]) / len(before),
             }
         )
@@ -519,92 +621,58 @@ class Manager:
                 keep.append(chk)
                 continue
             if now > t0 + timedelta(minutes=CHECK_AFTER_TO + 60):
-                continue  # zu alt (z. B. nach Neustart)
+                continue
             after = self._window(t0 + timedelta(minutes=CHECK_AFTER_FROM), t0 + timedelta(minutes=CHECK_AFTER_TO))
             if after:
-                self._evaluate_check(chk, after)
+                self._check_assignment(chk, t0, after)
         self.data["checks"] = keep
 
-    def _evaluate_check(self, chk: dict[str, Any], after: list[dict[str, Any]]) -> None:
+    def _check_assignment(self, chk: dict[str, Any], t0: datetime, after: list[dict[str, Any]]) -> None:
+        """Did another return react instead of the own one? (wrong sensor assignment)"""
         v = int(chk["v"])
-        slug = VALVES[v]["room"]
-        rl_after = {x: self._mean([s["rl"][x] for s in after]) for x in VALVES}
-        vl_after = self._mean([s["vl"] for s in after])
+        if max(chk["a"], chk["b"]) < 270 or abs(chk["b"] - chk["a"]) < 45:
+            return  # darunter reagiert ohnehin nichts
         heat_after = sum(1 for s in after if s["heating"]) / len(after)
+        if chk["heat"] <= 0.7 or heat_after <= 0.7:
+            return
         delta = {}
         for x in VALVES:
-            b, a = chk["rl"].get(str(x)), rl_after[x]
+            b, a = chk["rl"].get(str(x)), self._mean([s["rl"][x] for s in after])
             if a is not None and b is not None:
                 delta[x] = a - b
-        # Zuordnung prüfen
-        if abs(chk["b"] - chk["a"]) >= 45 and v in delta and chk["heat"] > 0.7 and heat_after > 0.7:
-            own = abs(delta[v])
-            t0 = dt_util.parse_datetime(chk["t"])
-            lo, hi = t0 - timedelta(minutes=CHECK_BEFORE_MIN + CHECK_AFTER_TO), t0 + timedelta(minutes=CHECK_AFTER_TO)
-            touched = {x for x, tc in self._last_change.items() if x != v and lo <= tc <= hi}
-            others = {x: abs(d) for x, d in delta.items() if x != v and x not in touched}
-            if others:
-                top = max(others, key=others.get)
-                if own < OWN_MIN_K and others[top] >= OTHER_MIN_K:
-                    self.log(
-                        "Auffällig", slug,
-                        f"Nach Änderung an V{v} reagierte S{top:02d} ({_de(delta[top])} K), "
-                        f"S{v:02d} kaum ({_de(delta[v])} K). Zuordnung prüfen.",
-                        {"ventil": f"V{v}"},
-                    )
-        # Kennlinien-Punkt
-        vl_b = chk.get("vl")
-        if (
-            v in delta and vl_b is not None and vl_after is not None
-            and abs(vl_after - vl_b) <= VL_MAX_DRIFT
-            and chk["heat"] > 0.7 and heat_after > 0.7
-            and chk["b"] < self.settings["travel_deg"] and chk["a"] < self.settings["travel_deg"]
-        ):
-            rl_b = chk["rl"].get(str(v))
-            rl_a = rl_after[v]
-            sp_b = vl_b - rl_b if rl_b is not None else None
-            sp_a = vl_after - rl_a if rl_a is not None else None
-            if sp_b and sp_a and sp_b > 0.5 and sp_a > 0.5:
-                ratio = min(20.0, max(0.05, sp_b / sp_a))
-                kl = self.data["kennlinie"]
-                kl["points"].append({"v": v, "a": chk["a"], "b": chk["b"], "ratio": round(ratio, 4), "t": chk["t"]})
-                kl["points"] = kl["points"][-200:]
-                self.log(
-                    "Kennlinie", slug,
-                    f"Punkt {len(kl['points'])}: V{v} {fmt_u(chk['a'])} → {fmt_u(chk['b'])}, "
-                    f"Spreizung {_de(sp_b)} → {_de(sp_a)} K",
-                    {"ventil": f"V{v}", "vorher_grad": _de(chk["a"]), "nachher_grad": _de(chk["b"]),
-                     "spreizung": _de(sp_a)},
-                )
-                self._refit()
-
-    def _refit(self) -> None:
-        kl = self.data["kennlinie"]
-        if len(kl["points"]) < MIN_POINTS or len(kl["points"]) % FIT_EVERY:
+        if v not in delta:
             return
-        res = fit_characteristic(kl["points"], self.settings["k_exp"], self.settings["k_range"], self.settings["travel_deg"])
-        if res is None:
+        lo, hi = t0 - timedelta(minutes=CHECK_BEFORE_MIN + CHECK_AFTER_TO), t0 + timedelta(minutes=CHECK_AFTER_TO)
+        touched = set()
+        for x in VALVES:
+            tc = dt_util.parse_datetime(self.data["changed"].get(str(x)) or "")
+            if x != v and tc is not None and lo <= tc <= hi:
+                touched.add(x)
+        others = {x: abs(d) for x, d in delta.items() if x != v and x not in touched}
+        if not others:
             return
-        k_exp, k_range, rms = res
-        changed = (k_exp, k_range) != (self.settings["k_exp"], self.settings["k_range"])
-        self.settings["k_exp"], self.settings["k_range"] = k_exp, k_range
-        kl["fitted"], kl["rms"] = True, round(rms, 3)
-        if changed:
-            self.log("Kennlinie", None,
-                     f"Neu berechnet aus {len(kl['points'])} Punkten: Exponent {_de(k_exp, 2)}, "
-                     f"kein Durchfluss ab {fmt_u(k_range)}. Empfehlungen können sich dadurch ändern.")
+        top = max(others, key=others.get)
+        if abs(delta[v]) < OWN_MIN_K and others[top] >= OTHER_MIN_K:
+            self.log("Auffällig", VALVES[v]["room"],
+                     f"Nach Änderung an V{v} reagierte S{top:02d} ({_de(delta[top])} K), "
+                     f"S{v:02d} kaum ({_de(delta[v])} K). Zuordnung prüfen.", valve=v)
 
-    def _write_data(self, now: datetime) -> None:
-        header = ["zeit", "aussen", "vorlauf", "betrieb"]
-        row = [dt_util.as_local(now).strftime("%Y-%m-%d %H:%M:%S"), _de(self.outdoor()), _de(self.vl()),
-               self._text(self.cfg.get(CONF_HEATING))]
-        for r in ROOMS:
-            header += [f"{r['slug']}_ist", f"{r['slug']}_soll"]
-            row += [_de(self.ist(r["slug"])), _de(self.data["soll"].get(r["slug"]))]
-        for v in VALVES:
-            header += [f"V{v}_ruecklauf", f"V{v}_spreizung", f"V{v}_grad"]
-            row += [_de(self.rl(v)), _de(self.spread(v)), _de(self.pos(v))]
-        self._csv(FILE_DATA, header, row)
+    # -------------------------------------------------------------- sampling
+
+    async def async_sample(self, now: datetime | None = None) -> None:
+        now = now or dt_util.utcnow()
+        self._flush_soll()
+        heating = self._heating()
+        self._buffer.append({"t": now, "heating": heating, "vl": self.vl(), "rl": {v: self.rl(v) for v in VALVES}})
+        self._process_checks(now)
+        self._measure_states(now)
+        out = self.outdoor()
+        for room in ROOMS:
+            self._sample_room(room["slug"], now, heating, out)
+        self._samples += 1
+        if self._samples % max(1, DATA_LOG_MINUTES // SAMPLE_MINUTES) == 0:
+            self.log("Messung", None, "")
+        self._save()
 
     # -------------------------------------------------------------- snapshot
 
@@ -615,16 +683,23 @@ class Manager:
         for v, c in VALVES.items():
             t = self.target(v)
             p = self.pos(v)
+            close = self.close_at(v)
             diff = None if t is None else t - p
+            f = self.data["fstate"].get(str(v))
+            state = None if f is None else ("zu" if f >= CLOSED_F else ("offen" if f < 0.08 else "gedrosselt"))
             valves.append(
                 {
                     "id": v, "schild": c["schild"], "room": c["room"], "q": c["q"],
-                    "pos": p, "pos_txt": fmt_u(p),
+                    "pos": p, "pos_txt": fmt_u(p), "pos_closed": p >= close,
                     "target": t, "target_txt": fmt_u(t) if t is not None else None,
+                    "target_closed": t is not None and t >= close,
                     "move_txt": None if diff is None else ("bleibt" if abs(diff) < 1 else
                                                              f"{fmt_u(abs(diff))} {'zudrehen' if diff > 0 else 'aufdrehen'}"),
                     "move": None if diff is None else (0 if abs(diff) < 1 else (1 if diff > 0 else -1)),
                     "excluded": v in ex, "rl": self.rl(v), "spread": self.spread(v),
+                    "state": state, "throttle": f,
+                    "close_at": close, "close_txt": fmt_u(close),
+                    "close_learned": self.data["close_at"].get(str(v)) is not None,
                 }
             )
         rooms = []
@@ -642,7 +717,7 @@ class Manager:
                 st = "nocalc"
             elif not self.at_targets(slug):
                 st = "adjust"
-            elif st not in ("ok", "measuring"):
+            elif st not in ("ok", "measuring", "limit"):
                 st = "measuring"
             sp = [x for x in (self.spread(v) for v in r["valves"]) if x is not None]
             rooms.append(
@@ -650,27 +725,19 @@ class Manager:
                     "slug": slug, "name": r["name"], "valves": r["valves"],
                     "ist": self.ist(slug), "soll": self.data["soll"].get(slug),
                     "status": st, "phase_hours": hours,
-                    "factor": self.data["room_factor"].get(slug, 1.0),
                     "spread_min": min(sp) if sp else None, "spread_max": max(sp) if sp else None,
                 }
             )
-        kl = self.data["kennlinie"]
-        curve = [[d, round(flow_fraction(d, self.settings["k_exp"], self.settings["k_range"]), 3)]
-                 for d in [i * 22.5 for i in range(int(self.settings["travel_deg"] / 22.5) + 1)]]
         return {
             "version": VERSION,
             "now": now.isoformat(),
             "vl": self.vl(), "outdoor": self.outdoor(), "heating": self._heating(),
+            "amb": self.data["amb"],
             "settings": self.settings,
-            "kennlinie": {"points": len(kl["points"]), "fitted": kl["fitted"], "rms": kl["rms"],
-                          "k_exp": self.settings["k_exp"], "k_range": self.settings["k_range"],
-                          "k_range_txt": fmt_u(self.settings["k_range"]), "curve": curve,
-                          "min_points": MIN_POINTS, "fit_every": FIT_EVERY},
             "rooms": rooms,
             "valves": valves,
             "log": list(reversed(self.data["log"][-150:])),
         }
-
 
 
 def _append_rows(batch: list[tuple[str, list[str], list[str]]]) -> None:

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "fbh_smart_balance"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 CONF_VL = "vl_entity"
 CONF_OUTDOOR = "outdoor_entity"
@@ -18,25 +18,34 @@ PANEL_TITLE = "FBH Balance"
 PANEL_ICON = "mdi:heating-coil"
 
 SAMPLE_MINUTES = 5          # Messintervall
-DATA_LOG_MINUTES = 10       # Zeile in der Messwerte-CSV
+DATA_LOG_MINUTES = 10       # Messzeile im Protokoll
 LOG_KEEP = 400              # Einträge im Speicher für die Anzeige (CSV behält alles)
 FILE_DIR = "fbh_smart_balance"
-FILE_SETTINGS = "einstellungen.csv"
-FILE_DATA = "messwerte.csv"
+FILE_LOG = "protokoll.csv"  # eine Datei: Ereignisse und Messwerte
 
 STEP_DEG = 22.5
-DESIGN_INDOOR = 20.0        # Auslegung laut Abgleich (innen)
+BAND_START = 270.0          # bis hierhin drosseln die Ventile praktisch nicht (gemessen 06.12.2026)
+DEFAULT_CLOSE = 360.0       # Annahme Schließpunkt, bis er je Ventil gemessen ist
+OPEN_MAX = 225.0            # bis hierhin gilt ein Ventil als offen (Vergleichswert für die Spreizung)
+AMB_DEFAULT = 20.0          # Rücklauf eines geschlossenen Kreises (Temperatur am Verteiler)
 
 DEFAULT_SETTINGS: dict = {
-    "travel_deg": 630.0,        # Stellweg: Stift berührt (offen) bis ganz zu = 1 U + 270°
-    "q_open": 2.3,              # l/min eines ganz offenen Ventils (Bezug der Kennlinie)
-    "k_exp": 1.5,               # Kennlinie Startannahme: Anteil = (1 - Winkel/Bereich) ^ Exponent
-    "k_range": 360.0,           # ab diesem Winkel praktisch kein Durchfluss
-    "ref_outdoor": 5.0,         # feste Bezugs-Außentemperatur, damit Empfehlungen nicht mit dem Wetter springen
+    "travel_deg": 630.0,        # Stellweg: Stift berührt (offen) bis Anschlag = 1 U + 270°
+    "q_open": 2.3,              # l/min eines ganz offenen Ventils (nur für die Startstellung)
     "tolerance": 0.3,           # K
     "phase_hours": 24.0,        # Mindestdauer einer Messphase
     "phase_heating_hours": 12.0,  # davon Stunden mit Heizbetrieb
     "excluded": [8, 12],        # bewusst zu, bekommen keine Empfehlung
+}
+
+# Gemessene Schließpunkte (Test 06.12.2026). Weitere lernt die App selbst.
+CLOSE_SEED: dict[int, float] = {6: 315.0}
+
+# Spreizung je Kreis bei offenem Ventil, als Abstand zum Mittel aller offenen Kreise (K).
+# Startwerte aus der Nacht 05./06.12.2026, werden laufend nachgeführt.
+SPREAD_OFFSET_SEED: dict[int, float] = {
+    1: 0.0, 2: -0.2, 3: -0.7, 4: -0.1, 5: -1.1, 6: 0.2, 7: 0.4, 8: 0.1,
+    9: -0.1, 10: 0.0, 11: -1.8, 12: 2.3, 13: 2.8, 14: 0.8, 15: 0.3, 16: 0.2,
 }
 
 # Ventile V1–V16 von links nach rechts. Rücklauffühler S01–S16 sitzen am gleichen Ventil.
@@ -85,8 +94,4 @@ ROOMS: list[dict] = [
 
 ROOM_BY_SLUG = {r["slug"]: r for r in ROOMS}
 
-SETTINGS_HEADER = [
-    "zeit", "typ", "raum", "ventil", "schild", "vorher_grad", "nachher_grad", "vorher", "nachher",
-    "empfohlen_grad", "empfohlen", "wie_empfohlen", "soll", "ist", "aussen", "vorlauf",
-    "ruecklauf", "spreizung", "betrieb", "text",
-]
+EVENT_HEADER = ["zeit", "typ", "raum", "ventil", "text", "vorher", "nachher", "empfohlen"]

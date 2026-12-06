@@ -1,14 +1,21 @@
 {
   "domain": "fbh_smart_balance",
   "name": "FBH Smart Balance",
-  "codeowners": ["@wliffers"],
+  "codeowners": [
+    "@wliffers"
+  ],
   "config_flow": true,
-  "dependencies": ["http", "frontend", "panel_custom", "websocket_api"],
+  "dependencies": [
+    "http",
+    "frontend",
+    "panel_custom",
+    "websocket_api"
+  ],
   "documentation": "https://github.com/wliffers/fbh-smart-balance",
   "issue_tracker": "https://github.com/wliffers/fbh-smart-balance/issues",
   "integration_type": "service",
   "iot_class": "calculated",
   "requirements": [],
   "single_config_entry": true,
-  "version": "0.2.0"
+  "version": "0.3.0"
 }
