@@ -20,37 +20,44 @@ def fmt_u(deg: float | None) -> str:
     return f"{turns} U + {rest_txt}°"
 
 
+def open_top(close_at: float) -> float:
+    """Highest position that still counts as open (no throttling) for a valve."""
+    return max(0.0, min(BAND_START, close_at - STEP_DEG))
+
+
 def start_position(q: float | None, q_open: float, close_at: float) -> float:
     """Start position from the Abgleich: circuits needing less than half the open flow start throttled."""
     if q is None or q / q_open >= 0.5:
         return 0.0
-    return min(BAND_START, close_at)
+    return step_closer(0.0, close_at)
 
 
-def ladder_index(pos: float) -> int:
-    """0 = open (below the throttling band), then one per 22.5° step inside the band."""
-    if pos < BAND_START:
+def ladder_index(pos: float, close_at: float = 360.0) -> int:
+    """0 = open (up to the top of the open range), then one per 22.5° step."""
+    top = open_top(close_at)
+    if pos <= top:
         return 0
-    return 1 + int(round((pos - BAND_START) / STEP_DEG))
+    return int(round((pos - top) / STEP_DEG))
 
 
 def step_closer(pos: float, close_at: float) -> float:
     """Next position towards closed. Unchanged if already closed."""
     if pos >= close_at:
         return pos
-    if pos < BAND_START:
-        return min(BAND_START, close_at)
+    top = open_top(close_at)
+    if pos <= top:
+        return min(top + STEP_DEG, close_at)
     return min(pos + STEP_DEG, close_at)
 
 
 def step_open(pos: float, close_at: float) -> float:
-    """Next position towards open. From the first band step it goes straight to open (0°)."""
+    """Next position towards open. Unchanged once the valve is in the open range."""
+    top = open_top(close_at)
+    if pos <= top:
+        return pos
     if pos >= close_at:
-        cand = close_at - STEP_DEG
-        return cand if cand >= BAND_START else 0.0
-    if pos <= BAND_START:
-        return 0.0
-    return pos - STEP_DEG
+        return max(close_at - STEP_DEG, top)
+    return max(pos - STEP_DEG, top)
 
 
 def pick_valve(valves: dict[int, tuple[float, float, float]], direction: int) -> int | None:
@@ -66,13 +73,11 @@ def pick_valve(valves: dict[int, tuple[float, float, float]], direction: int) ->
         if direction > 0:
             if pos >= close_at:
                 continue
-            key = (ladder_index(pos), q, v)
+            key = (ladder_index(pos, close_at), q, v)
         else:
             if step_open(pos, close_at) == pos:
                 continue
-            if pos < BAND_START:
-                continue
-            key = (-ladder_index(pos), -q, v)
+            key = (-ladder_index(pos, close_at), -q, v)
         if best is None or key < best[0]:
             best = (key, v)
     return best[1] if best else None

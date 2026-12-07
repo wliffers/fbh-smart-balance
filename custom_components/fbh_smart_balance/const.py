@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "fbh_smart_balance"
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 CONF_VL = "vl_entity"
 CONF_OUTDOOR = "outdoor_entity"
@@ -24,10 +24,17 @@ FILE_DIR = "fbh_smart_balance"
 FILE_LOG = "protokoll.csv"  # eine Datei: Ereignisse und Messwerte
 
 STEP_DEG = 22.5
-BAND_START = 270.0          # bis hierhin drosseln die Ventile praktisch nicht (gemessen 06.12.2026)
+BAND_START = 292.5          # bis hierhin sind alle Ventile praktisch offen (gemessen 06./07.12.2026)
 DEFAULT_CLOSE = 360.0       # Annahme Schließpunkt, bis er je Ventil gemessen ist
-OPEN_MAX = 225.0            # bis hierhin gilt ein Ventil als offen (Vergleichswert für die Spreizung)
+OPEN_MAX = 292.5            # bis hierhin gilt ein Ventil als offen (Vergleichswert für die Spreizung)
 AMB_DEFAULT = 20.0          # Rücklauf eines geschlossenen Kreises (Temperatur am Verteiler)
+
+AIR_DROP_K = 0.5            # so schnell fällt ein Raum nur beim Lüften ...
+AIR_WINDOW_MIN = 20         # ... innerhalb dieser Zeit
+AIR_RECOVER_K = 0.2         # bis auf diesen Abstand zum Wert vor dem Lüften zurück = vorbei
+AIR_MAX_HOURS = 2.0         # spätestens dann wird wieder gemessen
+DEFROST_DROP_K = 3.0        # Vorlauf so weit unter dem Üblichen = Abtauung, Messwert zählt nicht
+EVAL_MEAN_MIN = 60          # "Jetzt bewerten" nimmt das Mittel dieser Zeit
 
 DEFAULT_SETTINGS: dict = {
     "travel_deg": 630.0,        # Stellweg: Stift berührt (offen) bis Anschlag = 1 U + 270°
@@ -36,6 +43,7 @@ DEFAULT_SETTINGS: dict = {
     "phase_hours": 24.0,        # Mindestdauer einer Messphase
     "phase_heating_hours": 12.0,  # davon Stunden mit Heizbetrieb
     "excluded": [8, 12],        # bewusst zu, bekommen keine Empfehlung
+    "foreign": [],              # Räume mit Fremdwärme (Durchleitungen, Geräte)
 }
 
 # Gemessene Schließpunkte (Test 06.12.2026). Weitere lernt die App selbst.

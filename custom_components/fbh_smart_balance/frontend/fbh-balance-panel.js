@@ -13,13 +13,22 @@ const fmtU = (deg) => {
   return `${u} U + ${String(r).replace(".", ",")}°`;
 };
 const STATUS = {
-  adjust: ["Ventile anpassen", "var(--warning-color, #f59e0b)", 1],
-  setup: ["Wunschtemperatur fehlt", "var(--secondary-text-color)", 2],
-  measuring: ["Messung läuft", "var(--info-color, #3b82f6)", 3],
-  limit: ["Grenze erreicht", "var(--warning-color, #f59e0b)", 3],
-  nocalc: ["Keine Empfehlung", "var(--secondary-text-color)", 5],
-  ok: ["Passt", "var(--success-color, #22c55e)", 4],
+  adjust: ["Ventile anpassen", "var(--acc)", 1],
+  setup: ["Wunschtemperatur fehlt", "var(--mut)", 2],
+  measuring: ["Messung läuft", "var(--mut)", 3],
+  limit: ["Grenze erreicht", "var(--amb)", 3],
+  foreign: ["Fremdbeheizt", "var(--mut)", 5],
+  nocalc: ["Keine Empfehlung", "var(--mut)", 5],
+  ok: ["Passt", "var(--ink)", 4],
 };
+const CHEV = `<svg class="chev" aria-hidden="true" width="8" height="14" viewBox="0 0 8 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l6 6-6 6"/></svg>`;
+const ICON = {
+  home: '<path d="M3 11l9-7 9 7v9H3z"/>',
+  valves: '<circle cx="12" cy="12" r="8"/><path d="M12 4v8l5 3"/>',
+  log: '<path d="M5 4h14v16H5zM9 9h6M9 13h6"/>',
+  settings: '<circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/>',
+};
+const icon = (k) => `<svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${ICON[k]}</svg>`;
 
 class FbhBalancePanel extends HTMLElement {
   constructor() {
@@ -39,6 +48,8 @@ class FbhBalancePanel extends HTMLElement {
   set hass(h) {
     const first = !this._hass;
     this._hass = h;
+    const dark = !!(h && h.themes && h.themes.darkMode);
+    if (dark !== this._dark) { this._dark = dark; this.classList.toggle("dark", dark); }
     if (first) this._load();
     const mb = this.shadowRoot.querySelector("ha-menu-button");
     if (mb) mb.hass = h;
@@ -139,6 +150,10 @@ class FbhBalancePanel extends HTMLElement {
         this._call("set_valve", { valve: id, deg: s.editVal }); return;
       }
       case "cancel": s.edit = null; s.editSet = null; break;
+      case "foreign": {
+        const r = d.rooms.find((x) => x.slug === el.dataset.v);
+        this._call("set_foreign", { room: r.slug, foreign: !r.foreign }); return;
+      }
       case "exclude": {
         const id = Number(el.dataset.v);
         this._call("set_excluded", { valve: id, excluded: !valve(id).excluded }); return;
@@ -188,6 +203,7 @@ class FbhBalancePanel extends HTMLElement {
   }
 
   _statusText(r) {
+    if (r.airing && r.status !== "adjust" && r.status !== "setup") return "Lüften erkannt, Messung pausiert";
     if (r.status === "measuring") {
       return `Messung läuft (${num(r.phase_hours, 0)} von ${num(this._s.data.settings.phase_hours, 0)} h)`;
     }
@@ -197,31 +213,39 @@ class FbhBalancePanel extends HTMLElement {
   // ------------------------------------------------------------ views
 
   _roomList() {
-    return this._roomsSorted().map((r) => `
+    return `<div class="group">${this._roomsSorted().map((r) => `
       <button class="row room ${this._s.room === r.slug && this._desktop ? "sel" : ""}" data-a="room" data-v="${r.slug}">
         <div class="grow">
           <div class="t">${esc(r.name)}</div>
-          <div class="sub" style="color:${STATUS[r.status][1]}">● ${esc(this._statusText(r))}</div>
-          <div class="sub">${esc(this._circText(r))}</div>
+          <div class="sub" style="color:${STATUS[r.status][1]}">${esc(this._statusText(r))}</div>
+          <div class="fine">${esc(this._circText(r))}</div>
         </div>
         <div class="right">
-          <div class="t">${num(r.ist)} °C</div>
-          <div class="sub">${r.soll === null ? "kein Soll" : "Soll " + num(r.soll)}</div>
+          <div class="val">${num(r.ist)}°</div>
+          <div class="fine">${r.soll === null ? "kein Soll" : "Soll " + num(r.soll) + "°"}</div>
         </div>
-      </button>`).join("");
+        ${CHEV}
+      </button>`).join("")}</div>`;
+  }
+
+  _tiles() {
+    const d = this._s.data;
+    const tile = (l, v) => `<div class="tile"><div class="fine">${l}</div><div class="val">${v}</div></div>`;
+    return `<div class="tiles">${tile("Außen", num(d.outdoor) + "°")}${tile("Vorlauf", num(d.vl) + "°")}${tile("Betrieb", d.heating ? "Heizen" : "Pause")}</div>`;
   }
 
   _home() {
     const d = this._s.data;
     const next = this._roomsSorted().find((r) => r.status === "adjust");
+    const todo = next ? next.valves.map((id) => d.valves.find((v) => v.id === id)).filter((v) => v.move) : [];
     const hint = next ? `
       <button class="hint" data-a="room" data-v="${next.slug}">
-        <div class="grow"><div class="t">${esc(next.name)}: Ventile anpassen</div>
-        <div class="sub">${next.valves.length > 1 ? next.valves.length + " Kreise gemeinsam" : "1 Kreis"}</div></div>
-        <div class="chev">›</div>
+        <div class="grow"><div class="t">${esc(next.name)}: ${todo.length === 1 ? "1 Ventil" : todo.length + " Ventile"} anpassen</div>
+        <div class="sub">${esc(todo.map((v) => `V${v.id} auf ${v.target_txt}`).join(" · "))}</div></div>
+        <span class="pill">Öffnen</span>
       </button>` : "";
-    return `${hint}<div class="list">${this._roomList()}</div>
-      <div class="foot">Außen ${num(d.outdoor)} °C · Vorlauf ${num(d.vl)} °C · ${d.heating ? "Heizbetrieb" : "kein Heizbetrieb"}</div>`;
+    return `${this._tiles()}${hint}<div class="cap">Räume</div>${this._roomList()}
+      <div class="foot">Messung alle 5 min. Lüften, Abtauung und Warmwasser zählen nicht.</div>`;
   }
 
   // Drehscheibe: 0° oben, im Uhrzeigersinn = zudrehen. Zeigt Stellung jetzt, Ziel und den Drehweg.
@@ -233,16 +257,16 @@ class FbhBalancePanel extends HTMLElement {
     };
     const diff = to - from;
     const closing = diff > 0;
-    const col = closing ? "var(--warning-color,#f59e0b)" : "var(--info-color,#3b82f6)";
+    const col = "var(--acc)";
     let ticks = "";
     for (let i = 0; i < 16; i++) {
       const d = i * 22.5, major = i % 4 === 0;
       const [x1, y1] = pt(d, R + 4), [x2, y2] = pt(d, R + (major ? 14 : 9));
-      ticks += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="var(--secondary-text-color)" stroke-width="${major ? 2 : 1}"/>`;
+      ticks += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="var(--mut)" stroke-width="${major ? 2 : 1}"/>`;
     }
     const labels = [[0, "0°"], [90, "90°"], [180, "180°"], [270, "270°"]].map(([d, t]) => {
       const [x, y] = pt(d, R + 24);
-      return `<text x="${x}" y="${y}" font-size="11" text-anchor="middle" dominant-baseline="central" fill="var(--secondary-text-color)">${t}</text>`;
+      return `<text x="${x}" y="${y}" font-size="11" text-anchor="middle" dominant-baseline="central" fill="var(--mut)">${t}</text>`;
     }).join("");
     let arc = "";
     const span = Math.min(Math.abs(diff), 359.9);
@@ -261,13 +285,13 @@ class FbhBalancePanel extends HTMLElement {
     const mid = span === 0 ? "bleibt" : fmtU(Math.abs(diff));
     const dir = span === 0 ? "" : (closing ? "zudrehen ↻" : "aufdrehen ↺");
     return `<div class="dial"><svg viewBox="-14 -6 228 212" width="200" height="186" role="img" aria-label="Drehweg: ${mid} ${dir}">
-      <circle cx="${C}" cy="${C}" r="${R}" fill="none" stroke="var(--divider-color)" stroke-width="10"/>
+      <circle cx="${C}" cy="${C}" r="${R}" fill="none" stroke="var(--hair)" stroke-width="10"/>
       ${ticks}${labels}${arc}
-      ${hand(fx, fy, "var(--secondary-text-color)", 3, true)}
+      ${hand(fx, fy, "var(--mut)", 3, true)}
       ${span === 0 ? "" : hand(tx, ty, col, 4, false)}
-      <circle cx="${C}" cy="${C}" r="5" fill="var(--primary-text-color)"/>
+      <circle cx="${C}" cy="${C}" r="5" fill="var(--ink)"/>
     </svg>
-    <div class="dialtxt"><div class="big" style="color:${span === 0 ? "var(--success-color,#22c55e)" : col}">${mid}</div>
+    <div class="dialtxt"><div class="big" style="color:${span === 0 ? "var(--ink)" : col}">${mid}</div>
       <div class="t">${dir}</div>
       ${turns ? `<div class="sub">davon ${turns} volle Umdrehung${turns > 1 ? "en" : ""}</div>` : ""}
       <div class="sub">gestrichelt: jetzt ${fmtU(from)}</div>
@@ -276,16 +300,16 @@ class FbhBalancePanel extends HTMLElement {
 
   _stateChip(v) {
     if (!v.state) return "";
-    const c = v.state === "zu" ? "var(--error-color,#ef4444)" : v.state === "gedrosselt" ? "var(--warning-color,#f59e0b)" : "var(--success-color,#22c55e)";
-    return ` · <span style="color:${c}">gemessen: ${v.state}</span>`;
+    const c = v.state === "zu" ? "var(--mut)" : v.state === "gedrosselt" ? "var(--amb)" : "var(--ink)";
+    return ` <span class="chipst" style="color:${c}">gemessen: ${v.state}</span>`;
   }
 
   _valveRow(v) {
     const s = this._s;
     let right;
     if (v.excluded) right = `<span class="muted">bewusst zu</span>`;
-    else right = `<span class="big">${v.target_closed ? "zu · " : ""}${esc(v.target_txt)}</span>`;
-    const move = v.move === null ? "" : `<span style="color:${v.move === 0 ? "var(--success-color,#22c55e)" : "var(--warning-color,#f59e0b)"}">${esc(v.move_txt)}</span>`;
+    else right = `<span class="val">${v.target_closed ? "zu · " : ""}${esc(v.target_txt)}</span>`;
+    const move = v.move === null ? "" : `<span style="color:${v.move === 0 ? "var(--mut)" : "var(--acc)"}">${esc(v.move_txt)}</span>`;
     const actions = s.edit === v.id ? this._editor() : `
       <div class="acts">
         ${v.move ? `<button class="btn pri" data-a="done" data-v="${v.id}">Erledigt</button>` : ""}
@@ -294,8 +318,8 @@ class FbhBalancePanel extends HTMLElement {
     return `
       <div class="card valve">
         <div class="line"><span class="t">V${v.id} <span class="sub">${esc(v.schild)}</span></span>${right}</div>
-        <div class="line sub"><span>jetzt ${esc(v.pos_txt)}${this._stateChip(v)}</span>${move}</div>
-        <div class="sub">Rücklauf ${num(v.rl)} °C · Spreizung ${num(v.spread)} K</div>
+        <div class="line sub"><span>jetzt ${esc(v.pos_txt)}</span>${move}</div>
+        <div class="line sub"><span>Rücklauf ${num(v.rl)} °C · Spreizung ${num(v.spread)} K</span>${this._stateChip(v)}</div>
         ${v.move && s.edit !== v.id ? this._dial(v.pos, v.target) : ""}
         ${actions}
       </div>`;
@@ -329,18 +353,23 @@ class FbhBalancePanel extends HTMLElement {
           <div class="soll">${num(r.soll)} °C</div>
           <button class="sq" data-a="soll" data-room="${r.slug}" data-v="0.5" aria-label="0,5 Grad mehr">+</button>
         </div>`;
-    const canEval = r.soll !== null && !pending && r.status !== "nocalc" && r.ist !== null;
+    const canEval = r.soll !== null && !pending && r.status !== "nocalc" && r.ist !== null && !r.airing;
     return `
-      ${this._desktop ? "" : `<button class="back" data-a="view" data-v="home">‹ Übersicht</button>`}
-      <h2>${esc(r.name)}</h2>
-      <div class="sub">Ist ${num(r.ist)} °C · Außen ${num(d.outdoor)} °C · Vorlauf ${num(d.vl)} °C</div>
-      <div class="sub" style="color:${STATUS[r.status][1]};margin-top:4px">● ${esc(this._statusText(r))}</div>
-      <div class="card"><div class="lbl">Wunschtemperatur</div>${soll}</div>
-      <div class="lbl">Ventile${vs.length > 1 ? ` <span class="sub">· ${vs.length} Kreise, pro Schritt wird eines verstellt</span>` : ""}</div>
+      ${this._desktop ? "" : `<button class="back" data-a="view" data-v="home"><svg aria-hidden="true" width="10" height="16" viewBox="0 0 10 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1L2 8l6 7"/></svg>Übersicht</button>`}
+      <div class="hero">
+        <h2>${esc(r.name)}</h2>
+        <div class="temp">${num(r.ist)}°</div>
+        <div class="sub" style="color:${STATUS[r.status][1]}">${esc(this._statusText(r))}</div>
+        <div class="fine">Außen ${num(d.outdoor)} °C · Vorlauf ${num(d.vl)} °C</div>
+      </div>
+      <div class="card"><div class="fine">Wunschtemperatur</div>${soll}</div>
+      ${r.note ? `<div class="card dark"><div class="fine">Grund</div><div>${esc(r.note)}</div></div>` : ""}
+      <div class="cap">Ventile${vs.length > 1 ? ` · ${vs.length} Kreise, pro Schritt wird eines verstellt` : ""}</div>
       ${vs.map((v) => this._valveRow(v)).join("")}
       ${pending > 1 ? `<button class="btn pri wide" data-a="apply" data-v="${r.slug}">Alle wie angezeigt eingestellt</button>` : ""}
-      ${canEval ? `<button class="btn wide" data-a="evaluate" data-v="${r.slug}">Jetzt bewerten (nicht 24 h warten)</button>` : ""}
-      <div class="foot">Stellung immer ab offen (Stift berührt). Bis 0 U + 225° drosseln die Ventile nicht, geregelt wird ab 0 U + 270° in Schritten von 22,5°. Ob ein Ventil offen, gedrosselt oder zu ist, misst die App ca. 40 min nach dem Drehen am Rücklauf. Alles wird protokolliert.</div>`;
+      ${canEval ? `<button class="btn ${pending ? "" : "pri"} wide" data-a="evaluate" data-v="${r.slug}">Jetzt bewerten</button>` : ""}
+      <label class="chk"><input type="checkbox" data-a="foreign" data-v="${r.slug}" ${r.foreign ? "checked" : ""}> Raum wird fremdbeheizt (Durchleitungen, Geräte). Zu warm bei geschlossenen Ventilen ist dann kein Fehler.</label>
+      <div class="foot">Stellung immer ab offen (Stift berührt). Bis 0 U + 292,5° sind die Ventile praktisch offen, geregelt wird ab 0 U + 315° in Schritten von 22,5°. Ob ein Ventil offen, gedrosselt oder zu ist, misst die App ca. 40 min nach dem Drehen am Rücklauf. Lüften und Abtauung werden erkannt und nicht bewertet. Alles wird protokolliert.</div>`;
   }
 
   _valves() {
@@ -348,14 +377,15 @@ class FbhBalancePanel extends HTMLElement {
     const roomName = (slug) => d.rooms.find((r) => r.slug === slug).name;
     return `
       <h2>Ventilstellungen</h2>
-      <div class="sub">0 U + 0° = offen (Stift berührt). Anschlag = ${fmtU(d.settings.travel_deg)}. Zu sind die Ventile schon ab etwa 1 U + 0°. Antippen zum Ändern.</div>
-      <div class="list">
+      <div class="sub">0 U + 0° = offen (Stift berührt). Anschlag = ${fmtU(d.settings.travel_deg)}. Zu sind die Ventile je nach Ventil zwischen 0 U + 315° und 1 U + 0°. Antippen zum Ändern.</div>
+      <div class="group">
       ${d.valves.map((v) => `
         <div class="vrow">
           <button class="row" data-a="edit" data-v="${v.id}">
             <div class="grow"><div class="t">V${v.id} <span class="sub">${esc(v.schild)}</span></div>
             <div class="sub">${esc(roomName(v.room))}${v.excluded ? " · bewusst zu" : ""}${this._stateChip(v)}</div></div>
-            <div class="right"><div class="t">${esc(v.pos_txt)}</div><div class="sub">RL ${num(v.rl)} °C</div></div>
+            <div class="right"><div class="t">${esc(v.pos_txt)}</div><div class="fine">RL ${num(v.rl)} °C</div></div>
+            ${CHEV}
           </button>
           ${this._s.edit === v.id ? `${this._editor()}
             <label class="chk"><input type="checkbox" data-a="exclude" data-v="${v.id}" ${v.excluded ? "checked" : ""}> bewusst zu (keine Empfehlung)</label>` : ""}
@@ -367,7 +397,7 @@ class FbhBalancePanel extends HTMLElement {
     const s = this._s;
     const d = s.data;
     const ranges = [[7, "7 Tage"], [30, "30 Tage"], [90, "90 Tage"], [0, "Alles"]];
-    const color = (t) => (t === "Auffällig" || t === "Grenze" || t === "Schließpunkt" ? "var(--warning-color,#f59e0b)" : t === "Messphase" ? "var(--success-color,#22c55e)" : "var(--primary-text-color)");
+    const color = (t) => (t === "Auffällig" || t === "Grenze" || t === "Schließpunkt" || t === "Lüften" ? "var(--amb)" : t === "Empfehlung" ? "var(--acc)" : "var(--ink)");
     const time = (iso) => new Date(iso).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
     return `
       <h2>Protokoll</h2>
@@ -382,8 +412,8 @@ class FbhBalancePanel extends HTMLElement {
         <textarea data-a="note" rows="2" placeholder="z. B. Fenster Schlafzimmer offen">${esc(s.note)}</textarea>
         <button class="btn wide" data-a="note-save">Notiz speichern</button>
       </div>
-      <div class="list">
-        ${d.log.map((e) => `<div class="entry"><div class="sub">${time(e.t)} · ${esc(e.typ)}${e.raum ? " · " + esc(e.raum) : ""}</div>
+      <div class="group">
+        ${d.log.map((e) => `<div class="entry"><div class="fine">${time(e.t)} · ${esc(e.typ)}${e.raum ? " · " + esc(e.raum) : ""}</div>
           <div style="color:${color(e.typ)}">${esc(e.text)}</div></div>`).join("")}
       </div>`;
   }
@@ -398,7 +428,7 @@ class FbhBalancePanel extends HTMLElement {
         <button class="sq" data-a="set-step" data-v="1">+</button></div>
         <div class="acts"><button class="btn pri" data-a="set-save">Speichern</button><button class="btn" data-a="cancel">Abbrechen</button></div></div>`;
     }
-    return `<button class="row card" data-a="set-edit" data-v="${key}"><div class="grow"><div class="lbl">${label}</div><div class="big">${value}</div></div><div class="chev">›</div></button>`;
+    return `<button class="row card" data-a="set-edit" data-v="${key}"><div class="grow"><div class="fine">${label}</div><div class="val">${value}</div></div>${CHEV}</button>`;
   }
 
   _settings() {
@@ -437,7 +467,7 @@ class FbhBalancePanel extends HTMLElement {
     </div>`;
     const header = `<header>
       ${this._narrow ? "<ha-menu-button></ha-menu-button>" : ""}
-      <h1>Heizungsabgleich</h1>${toggle}</header>`;
+      <div class="grow"><div class="fine">Südwall 84</div><h1>FBH Balance</h1></div>${toggle}</header>`;
     let body = "";
     if (!d) {
       body = `<div class="pad">${s.error ? `<div class="err">${esc(s.error)}</div>` : "Lädt …"}</div>`;
@@ -447,7 +477,7 @@ class FbhBalancePanel extends HTMLElement {
       const tabBar = `<nav class="tabs">${tabs.map(([v, l]) => `<button class="${s.tab === v ? "on" : ""}" data-a="tab" data-v="${v}">${l}</button>`).join("")}</nav>`;
       let content;
       if (s.tab === "rooms") {
-        content = `<div class="cols"><div class="col list">${this._roomList()}</div><div class="col detail">${this._room()}</div></div>`;
+        content = `<div class="cols"><div class="col">${this._tiles()}<div class="cap">Räume</div>${this._roomList()}</div><div class="col detail">${this._room()}</div></div>`;
       } else {
         content = `<div class="narrowcol">${s.tab === "valves" ? this._valves() : s.tab === "log" ? this._log() : this._settings()}</div>`;
       }
@@ -455,9 +485,9 @@ class FbhBalancePanel extends HTMLElement {
     } else {
       const v = s.view;
       const content = v === "room" ? this._room() : v === "valves" ? this._valves() : v === "log" ? this._log() : v === "settings" ? this._settings() : this._home();
-      const nav = [["home", "Übersicht"], ["valves", "Ventile"], ["log", "Protokoll"], ["settings", "Einstellungen"]];
+      const nav = [["home", "Räume"], ["valves", "Ventile"], ["log", "Protokoll"], ["settings", "Mehr"]];
       body = `<div class="pad mob">${s.error ? `<div class="err">${esc(s.error)}</div>` : ""}${content}</div>
-        <nav class="bottom">${nav.map(([k, l]) => `<button class="${v === k || (v === "room" && k === "home") ? "on" : ""}" data-a="view" data-v="${k}">${l}</button>`).join("")}</nav>`;
+        <nav class="bottom">${nav.map(([k, l]) => `<button class="${v === k || (v === "room" && k === "home") ? "on" : ""}" data-a="view" data-v="${k}">${icon(k)}${l}</button>`).join("")}</nav>`;
     }
     const scrollY = root.querySelector(".scroll")?.scrollTop || 0;
     const focusNote = root.activeElement && root.activeElement.dataset && root.activeElement.dataset.a === "note";
@@ -471,65 +501,96 @@ class FbhBalancePanel extends HTMLElement {
 }
 
 const CSS = `
-:host{display:block;height:100%;background:var(--primary-background-color);color:var(--primary-text-color);font-family:var(--paper-font-body1_-_font-family, Roboto, system-ui, sans-serif)}
+:host{--acc:#0066cc;--acc-focus:#0071e3;--ink:#1d1d1f;--mut:#6e6e73;--bg:#f5f5f7;--card:#ffffff;--hair:#e0e0e0;--amb:#b25000;--err:#b3261e;
+  --chip:rgba(210,210,215,.64);--pearl:#fafafc;--tile:#272729;--tile-ink:#ffffff;--tile-mut:#cccccc;--bar:rgba(245,245,247,.8);
+  display:block;height:100%;background:var(--bg);color:var(--ink);
+  font:400 1.0625rem/1.47 system-ui,-apple-system,BlinkMacSystemFont,"Inter",sans-serif;letter-spacing:-.022em}
+:host(.dark){--acc:#2997ff;--acc-focus:#2997ff;--ink:#f5f5f7;--mut:#a1a1a6;--bg:#000000;--card:#1c1c1e;--hair:#38383a;--amb:#ff9f0a;--err:#ff6961;
+  --chip:rgba(118,118,128,.36);--pearl:#2a2a2c;--tile:#2a2a2c;--tile-ink:#ffffff;--tile-mut:#cccccc;--bar:rgba(22,22,23,.8)}
 .wrap{display:flex;flex-direction:column;height:100%}
-header{display:flex;align-items:center;gap:12px;padding:8px 16px;min-height:56px;box-sizing:border-box;background:var(--app-header-background-color, var(--primary-color));color:var(--app-header-text-color, #fff)}
-header h1{flex:1;font-size:20px;font-weight:500;margin:0}
-.seg{display:flex;background:rgba(0,0,0,.18);border-radius:10px;padding:3px;gap:2px}
-.seg button{border:0;background:transparent;color:inherit;font:inherit;font-size:13px;padding:6px 10px;border-radius:8px;cursor:pointer;min-height:32px}
-.seg button.on{background:rgba(255,255,255,.25);font-weight:600}
+header{display:flex;align-items:center;gap:12px;padding:10px 16px;min-height:60px;box-sizing:border-box;background:var(--bar);
+  -webkit-backdrop-filter:saturate(180%) blur(20px);backdrop-filter:saturate(180%) blur(20px);border-bottom:1px solid var(--hair);color:var(--ink)}
+header h1{font-size:1.3125rem;font-weight:600;line-height:1.19;letter-spacing:-.01em;margin:0}
+.seg{display:flex;background:var(--chip);border-radius:9999px;padding:3px;gap:2px}
+.seg button{border:0;background:transparent;color:var(--ink);font-size:.75rem;padding:6px 12px;border-radius:9999px;min-height:32px}
+.seg button.on{background:var(--card);font-weight:600}
 .scroll{flex:1;overflow:auto}
 .pad{padding:16px;max-width:1280px;margin:0 auto;box-sizing:border-box}
-.pad.mob{padding-bottom:90px;max-width:560px}
-h2{font-size:24px;margin:4px 0 4px}
-button{font:inherit;color:inherit}
-.row{display:flex;align-items:center;gap:12px;width:100%;text-align:left;background:transparent;border:0;border-bottom:1px solid var(--divider-color);padding:12px 4px;min-height:48px;cursor:pointer}
-.row.sel{background:var(--secondary-background-color);border-radius:12px}
+.pad.mob{padding-bottom:110px;max-width:560px}
+h2{font-size:1.75rem;font-weight:600;line-height:1.14;letter-spacing:-.02em;margin:4px 0}
+button{font:inherit;letter-spacing:inherit;color:inherit;cursor:pointer;transition:transform .1s ease-out}
+button:active{transform:scale(.97)}
+button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--acc-focus);outline-offset:2px}
+.group{background:var(--card);border:1px solid var(--hair);border-radius:18px;overflow:hidden}
+.row{display:flex;align-items:center;gap:12px;width:100%;text-align:left;background:transparent;border:0;border-top:1px solid var(--hair);padding:13px 16px;min-height:48px}
+.group>.row:first-child,.group>.vrow:first-child,.group>.vrow:first-child .row,.group>.entry:first-child{border-top:0}
+.sub+.group{margin-top:12px}
+.row.sel{background:var(--pearl)}
 .grow{flex:1;min-width:0}
 .right{text-align:right}
-.t{font-size:16px;font-weight:500}
-.sub{font-size:13px;color:var(--secondary-text-color)}
-.big{font-size:20px;font-weight:700}
-.muted{color:var(--secondary-text-color);font-size:14px}
-.lbl{font-size:15px;font-weight:600;margin:6px 0}
-.card{background:var(--card-background-color);border-radius:14px;padding:12px 14px;margin:12px 0;box-shadow:var(--ha-card-box-shadow,none);border:1px solid var(--divider-color);box-sizing:border-box;width:100%}
-button.card{cursor:pointer;text-align:left}
-.line{display:flex;justify-content:space-between;align-items:baseline;gap:8px;padding:2px 0}
-.hint{display:flex;align-items:center;gap:12px;width:100%;text-align:left;border:0;border-radius:14px;padding:14px 16px;margin:12px 0;background:color-mix(in srgb, var(--warning-color,#f59e0b) 18%, var(--card-background-color));cursor:pointer}
-.chev{font-size:24px;color:var(--secondary-text-color)}
-.stepper,.editor{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:6px 0}
-.soll{font-size:36px;font-weight:700}
+.t{font-size:1.0625rem;font-weight:600;line-height:1.24}
+.sub{font-size:.875rem;line-height:1.43;letter-spacing:-.016em;color:var(--mut)}
+.fine{font-size:.75rem;line-height:1.4;letter-spacing:-.01em;color:var(--mut)}
+.val{font-size:1.3125rem;font-weight:600;line-height:1.19;letter-spacing:-.01em}
+.big{font-size:1.75rem;font-weight:600;line-height:1.14;letter-spacing:-.02em}
+.muted{color:var(--mut);font-size:.875rem}
+.cap{font-size:.875rem;font-weight:600;letter-spacing:-.016em;color:var(--mut);margin:24px 4px 8px}
+.lbl{font-size:.875rem;font-weight:600;letter-spacing:-.016em;color:var(--mut);margin:0 0 6px}
+.chev{flex:none;color:var(--mut);opacity:.7}
+.tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.tile{background:var(--card);border:1px solid var(--hair);border-radius:18px;padding:12px 14px}
+.card{background:var(--card);border:1px solid var(--hair);border-radius:18px;padding:16px;margin:12px 0;box-sizing:border-box;width:100%}
+.card.dark{background:var(--tile);border-color:transparent;color:var(--tile-ink)}
+.card.dark .fine{color:var(--tile-mut)}
+button.card{text-align:left}
+.line{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:3px 0}
+.chipst{border:1px solid var(--hair);border-radius:9999px;padding:3px 12px;white-space:nowrap}
+.hint{display:flex;align-items:center;gap:12px;width:100%;text-align:left;border:0;border-radius:18px;padding:16px;margin:16px 0 0;background:var(--tile);color:var(--tile-ink)}
+.hint .sub{color:var(--tile-mut)}
+.pill{flex:none;background:var(--acc);color:#fff;border-radius:9999px;padding:10px 18px;font-size:.875rem}
+:host(.dark) .pill,:host(.dark) .btn.pri,:host(.dark) .chip.on{color:#000}
+.hero{text-align:center;padding:4px 0 8px}
+.temp{font-size:5rem;font-weight:600;line-height:1.07;letter-spacing:-.03em}
+.stepper,.editor{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:6px 0 0}
+.soll{font-size:1.75rem;font-weight:600;line-height:1.14;letter-spacing:-.02em}
 .ev{text-align:center}
-.sq{width:52px;height:52px;border-radius:12px;border:0;background:var(--secondary-background-color);font-size:26px;cursor:pointer}
-.acts{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
-.btn{border:1px solid var(--divider-color);background:var(--secondary-background-color);border-radius:12px;padding:10px 14px;min-height:44px;cursor:pointer;font-size:15px}
-.btn.pri{background:var(--primary-color);color:var(--text-primary-color,#fff);border-color:transparent;font-weight:600}
-.btn.warn{background:var(--error-color,#ef4444);color:#fff}
+.sq{width:48px;height:48px;border-radius:9999px;border:0;background:var(--chip);font-size:1.5rem;line-height:1}
+.acts{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+.btn{border:1px solid var(--acc);background:transparent;color:var(--acc);border-radius:9999px;padding:11px 22px;min-height:44px}
+.btn.pri{background:var(--acc);color:#fff;border-color:transparent}
+.btn.warn{background:var(--err);color:#fff;border-color:transparent}
 .btn.wide{width:100%;margin:8px 0}
-.back{border:0;background:transparent;color:var(--secondary-text-color);font-size:15px;padding:8px 0;min-height:44px;cursor:pointer}
-.foot{font-size:12px;color:var(--secondary-text-color);margin:16px 0;line-height:1.5}
-.chips{display:flex;gap:6px;margin:6px 0}
-.chip{flex:1;border:1px solid var(--divider-color);background:transparent;border-radius:10px;min-height:36px;cursor:pointer;font-size:13px}
-.chip.on{background:var(--primary-color);color:var(--text-primary-color,#fff);border-color:transparent}
-textarea{width:100%;box-sizing:border-box;border-radius:10px;border:1px solid var(--divider-color);background:var(--primary-background-color);color:inherit;font:inherit;padding:8px}
-.entry{padding:10px 0;border-bottom:1px solid var(--divider-color);font-size:14px}
-.err{background:var(--error-color,#ef4444);color:#fff;border-radius:10px;padding:10px 12px;margin-bottom:12px}
-.chk{display:flex;gap:8px;align-items:center;padding:8px 0 12px;font-size:14px}
-.chk input{width:20px;height:20px}
+.back{display:inline-flex;align-items:center;gap:6px;border:0;background:transparent;color:var(--acc);padding:0 4px;min-height:44px}
+.foot{font-size:.75rem;color:var(--mut);margin:16px 4px;line-height:1.4;letter-spacing:-.01em}
+.chips{display:flex;gap:6px;margin:8px 0}
+.chip{flex:1;border:1px solid var(--hair);background:var(--card);border-radius:9999px;min-height:44px;font-size:.875rem}
+.chip.on{border:2px solid var(--acc-focus);font-weight:600}
+:host(.dark) .chip.on{color:var(--ink)}
+textarea{width:100%;box-sizing:border-box;border-radius:11px;border:1px solid var(--hair);background:var(--pearl);color:inherit;font:inherit;padding:10px 12px}
+.entry{padding:12px 16px;border-top:1px solid var(--hair);font-size:.875rem;line-height:1.43}
+.err{background:var(--err);color:#fff;border-radius:18px;padding:12px 16px;margin-bottom:12px}
+.chk{display:flex;gap:12px;align-items:center;padding:10px 4px;font-size:.875rem;line-height:1.43;min-height:44px}
+.chk input{width:22px;height:22px;flex:none;accent-color:var(--acc)}
 .dial{display:flex;align-items:center;gap:8px;margin:8px 0;flex-wrap:wrap}
 .dial svg{flex:0 0 auto;max-width:55%;height:auto}
 .dialtxt{flex:1;min-width:110px}
-.vrow{border-bottom:1px solid var(--divider-color)}
-.vrow .row{border-bottom:0}
-nav.bottom{position:fixed;left:0;right:0;bottom:0;display:flex;background:var(--card-background-color);border-top:1px solid var(--divider-color);padding-bottom:env(safe-area-inset-bottom)}
-nav.bottom button{flex:1;border:0;background:transparent;min-height:56px;font-size:13px;color:var(--secondary-text-color);cursor:pointer}
-nav.bottom button.on{color:var(--primary-color);font-weight:600}
-nav.tabs{display:flex;gap:4px;padding:8px 16px 0;max-width:1280px;margin:0 auto;box-sizing:border-box}
-nav.tabs button{border:0;background:transparent;padding:10px 14px;border-bottom:3px solid transparent;cursor:pointer;font-size:15px;color:var(--secondary-text-color)}
-nav.tabs button.on{border-bottom-color:var(--primary-color);color:var(--primary-text-color);font-weight:600}
-.cols{display:grid;grid-template-columns:380px 1fr;gap:24px;align-items:start}
-.col.detail{background:var(--card-background-color);border:1px solid var(--divider-color);border-radius:18px;padding:8px 20px}
+.vrow{border-top:1px solid var(--hair)}
+.vrow .row{border-top:0}
+.vrow .editor,.vrow .acts,.vrow .dial,.vrow .chk{margin-left:16px;margin-right:16px}
+.vrow .acts{margin-bottom:8px}
+nav.bottom{position:fixed;left:0;right:0;bottom:0;display:flex;background:var(--bar);-webkit-backdrop-filter:saturate(180%) blur(20px);backdrop-filter:saturate(180%) blur(20px);
+  border-top:1px solid var(--hair);padding:6px 8px env(safe-area-inset-bottom)}
+nav.bottom button{flex:1;display:flex;flex-direction:column;align-items:center;gap:2px;border:0;background:transparent;min-height:56px;font-size:.75rem;color:var(--mut)}
+nav.bottom button.on{color:var(--acc);font-weight:600}
+nav.tabs{display:flex;gap:4px;padding:12px 16px 0;max-width:1280px;margin:0 auto;box-sizing:border-box}
+nav.tabs button{border:0;background:transparent;padding:8px 16px;border-radius:9999px;min-height:44px;font-size:.875rem;color:var(--mut)}
+nav.tabs button.on{background:var(--card);color:var(--ink);font-weight:600;box-shadow:inset 0 0 0 1px var(--hair)}
+.cols{display:grid;grid-template-columns:400px 1fr;gap:24px;align-items:start}
+.col.detail{min-width:0}
 .narrowcol{max-width:720px}
+@media (prefers-reduced-motion: reduce){button{transition:none}button:active{transform:none}}
+@media (prefers-reduced-transparency: reduce){header,nav.bottom{background:var(--bg);-webkit-backdrop-filter:none;backdrop-filter:none}}
+@media (prefers-contrast: more){:host{--hair:#8e8e93;--mut:#48484a}:host(.dark){--mut:#d1d1d6}}
 `;
 
 if (!customElements.get("fbh-balance-panel")) customElements.define("fbh-balance-panel", FbhBalancePanel);
