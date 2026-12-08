@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "fbh_smart_balance"
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 
 CONF_VL = "vl_entity"
 CONF_OUTDOOR = "outdoor_entity"
@@ -18,12 +18,13 @@ PANEL_TITLE = "FBH Balance"
 PANEL_ICON = "mdi:heating-coil"
 
 SAMPLE_MINUTES = 5          # Messintervall
-DATA_LOG_MINUTES = 10       # Messzeile im Protokoll
+DATA_LOG_MINUTES = 5        # Messzeile im Protokoll
 LOG_KEEP = 400              # Einträge im Speicher für die Anzeige (CSV behält alles)
 FILE_DIR = "fbh_smart_balance"
 FILE_LOG = "protokoll.csv"  # eine Datei: Ereignisse und Messwerte
 
-STEP_DEG = 22.5
+STEP_DEG = 22.5             # Schrittweite der Empfehlungen
+FINE_DEG = 11.25            # halbe Raste: feinste Stellung, die eingetragen werden kann
 BAND_START = 292.5          # bis hierhin sind alle Ventile praktisch offen (gemessen 06./07.12.2026)
 DEFAULT_CLOSE = 360.0       # Annahme Schließpunkt, bis er je Ventil gemessen ist
 OPEN_MAX = 292.5            # bis hierhin gilt ein Ventil als offen (Vergleichswert für die Spreizung)
@@ -35,6 +36,12 @@ AIR_RECOVER_K = 0.2         # bis auf diesen Abstand zum Wert vor dem Lüften zu
 AIR_MAX_HOURS = 2.0         # spätestens dann wird wieder gemessen
 DEFROST_DROP_K = 3.0        # Vorlauf so weit unter dem Üblichen = Abtauung, Messwert zählt nicht
 EVAL_MEAN_MIN = 60          # "Jetzt bewerten" nimmt das Mittel dieser Zeit
+EVAL_HOURS = 6              # eine Messphase wird nach den letzten Stunden bewertet, nicht nach dem 24-h-Mittel
+TREND_MIN = 0.03            # K/h: bewegt sich der Raum noch so schnell auf Soll zu, wird die Bewertung verschoben
+TREND_WAIT_HOURS = 2        # ... um diese Zeit
+TREND_MAX_WAITS = 12        # ... höchstens so oft
+STEADY_K = 0.3              # Rücklauf gilt als ruhig, wenn er sich in 30 min um weniger ändert
+CURVE_HINT_ROOMS = 2        # so viele Räume mit offenen Ventilen zu kalt = Hinweis auf die Heizkurve
 
 DEFAULT_SETTINGS: dict = {
     "travel_deg": 630.0,        # Stellweg: Stift berührt (offen) bis Anschlag = 1 U + 270°
@@ -44,6 +51,8 @@ DEFAULT_SETTINGS: dict = {
     "phase_heating_hours": 12.0,  # davon Stunden mit Heizbetrieb
     "excluded": [8, 12],        # bewusst zu, bekommen keine Empfehlung
     "foreign": [],              # Räume mit Fremdwärme (Durchleitungen, Geräte)
+    "keep_flow": True,          # Kreise nie ganz schließen: letzter Schritt bleibt eine halbe Raste vor zu
+    "pv_entity": "",            # optional: PV-Leistung oder Einstrahlung für das Protokoll
 }
 
 # Gemessene Schließpunkte (Test 06.12.2026). Weitere lernt die App selbst.
@@ -101,5 +110,18 @@ ROOMS: list[dict] = [
 ]
 
 ROOM_BY_SLUG = {r["slug"]: r for r in ROOMS}
+
+# Zusätzliche Messwerte nur für das Protokoll: (Spalte, Sensor, Nachkommastellen). Fehlt ein Sensor, bleibt die Spalte leer.
+EXTRA_SENSORS: list[tuple[str, str, int]] = [
+    ("wp_waermeleistung", "sensor.wh_warmepumpe_evoblock_warmeleistung", 0),
+    ("heizung_strom", "sensor.heizung_gesamtleistung", 0),
+    ("wp_anforderung", "sensor.wh_warmepumpe_evoblock_leistungsanforderung", 0),
+    ("wp_ruecklauf", "sensor.wh_warmepumpe_evoblock_rucklauftemperatur", 1),
+    ("wp_spreizung", "sensor.wh_warmepumpe_evoblock_spreizung", 1),
+    ("wp_vorlauf_soll", "sensor.wh_heizkreis_evoblock_hz_vorlaufsolltemperatur", 1),
+    ("wp_verdampfung", "sensor.wh_warmepumpe_evoblock_verdampfungstemperatur", 1),
+    ("wp_warmwasser", "sensor.wh_warmwasser_evoblock_warmwassertemperatur", 1),
+    ("aussen_fein", "sensor.hmip_temperatur_und_luftfeuchtigkeitssensor_aussen_temperature", 1),
+]
 
 EVENT_HEADER = ["zeit", "typ", "raum", "ventil", "text", "vorher", "nachher", "empfohlen"]

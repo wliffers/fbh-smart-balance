@@ -1,7 +1,7 @@
 """Pure calculation functions (no Home Assistant imports, unit-testable)."""
 from __future__ import annotations
 
-from .const import BAND_START, STEP_DEG
+from .const import BAND_START, FINE_DEG, STEP_DEG
 
 
 def round_step(deg: float, step: float = STEP_DEG) -> float:
@@ -9,14 +9,19 @@ def round_step(deg: float, step: float = STEP_DEG) -> float:
     return round(float(deg) / step) * step
 
 
+def round_fine(deg: float) -> float:
+    """Round to half notches (11.25°), the finest position that can be entered."""
+    return round(float(deg) / FINE_DEG) * FINE_DEG
+
+
 def fmt_u(deg: float | None) -> str:
     """Angle as 'n U + r°' (German decimal comma)."""
     if deg is None:
         return "–"
-    d = round_step(abs(deg))
+    d = round_fine(abs(deg))
     turns = int(d // 360)
     rest = d - turns * 360
-    rest_txt = f"{rest:.1f}".rstrip("0").rstrip(".").replace(".", ",")
+    rest_txt = f"{rest:.2f}".rstrip("0").rstrip(".").replace(".", ",")
     return f"{turns} U + {rest_txt}°"
 
 
@@ -48,6 +53,20 @@ def step_closer(pos: float, close_at: float) -> float:
     if pos <= top:
         return min(top + STEP_DEG, close_at)
     return min(pos + STEP_DEG, close_at)
+
+
+def step_closer_keep_flow(pos: float, close_at: float) -> float | None:
+    """Next position towards closed that still lets water through, None if there is none.
+
+    A full step that would close the valve becomes a half notch; after that the valve stays.
+    """
+    if pos >= close_at:
+        return None
+    nxt = step_closer(pos, close_at)
+    if nxt < close_at:
+        return nxt
+    half = max(pos, open_top(close_at)) + FINE_DEG
+    return half if pos < half < close_at else None
 
 
 def step_open(pos: float, close_at: float) -> float:

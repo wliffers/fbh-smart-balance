@@ -1,13 +1,14 @@
 /* FBH Smart Balance – Seitenleisten-Panel für Home Assistant */
 const DOMAIN = "fbh_smart_balance";
 const STEP = 22.5;
+const FINE = 11.25; // halbe Raste
 
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const num = (v, d = 1) => (v === null || v === undefined || Number.isNaN(v) ? "–" : Number(v).toFixed(d).replace(".", ","));
 const fmtU = (deg) => {
   if (deg === null || deg === undefined) return "–";
-  const d = Math.round(Math.abs(deg) / STEP) * STEP;
+  const d = Math.round(Math.abs(deg) / FINE) * FINE;
   const u = Math.floor(d / 360);
   const r = d - u * 360;
   return `${u} U + ${String(r).replace(".", ",")}°`;
@@ -18,6 +19,7 @@ const STATUS = {
   measuring: ["Messung läuft", "var(--mut)", 3],
   limit: ["Grenze erreicht", "var(--amb)", 3],
   foreign: ["Fremdbeheizt", "var(--mut)", 5],
+  paused: ["Pausiert", "var(--mut)", 5],
   nocalc: ["Keine Empfehlung", "var(--mut)", 5],
   ok: ["Passt", "var(--ink)", 4],
 };
@@ -36,12 +38,13 @@ class FbhBalancePanel extends HTMLElement {
     this.attachShadow({ mode: "open" });
     this._s = {
       data: null, view: "home", room: null, layout: "auto", range: 7,
-      edit: null, editVal: 0, note: "", error: "", tab: "rooms", confirmReset: false, editSet: null,
+      edit: null, editVal: 0, note: "", error: "", tab: "rooms", confirmReset: false, editSet: null, pv: null,
     };
     try { this._s.layout = localStorage.getItem("fbh_balance_layout") || "auto"; } catch (e) { /* ignore */ }
     this.shadowRoot.addEventListener("click", (ev) => this._onClick(ev));
     this.shadowRoot.addEventListener("input", (ev) => {
       if (ev.target.dataset.a === "note") this._s.note = ev.target.value;
+      if (ev.target.dataset.a === "pv") this._s.pv = ev.target.value;
     });
   }
 
@@ -89,7 +92,7 @@ class FbhBalancePanel extends HTMLElement {
     this._render();
   }
 
-  _load() { if (this._s.edit === null && this._s.editSet === null) this._call("state"); }
+  _load() { if (this._s.edit === null && this._s.editSet === null && this._s.pv === null) this._call("state"); }
 
   async _download() {
     try {
@@ -122,8 +125,8 @@ class FbhBalancePanel extends HTMLElement {
         s.layout = el.dataset.v;
         try { localStorage.setItem("fbh_balance_layout", s.layout); } catch (e) { /* ignore */ }
         break;
-      case "view": s.view = el.dataset.v; s.edit = null; s.editSet = null; s.confirmReset = false; break;
-      case "tab": s.tab = el.dataset.v; s.edit = null; s.editSet = null; s.confirmReset = false; break;
+      case "view": s.view = el.dataset.v; s.edit = null; s.editSet = null; s.confirmReset = false; s.pv = null; break;
+      case "tab": s.tab = el.dataset.v; s.edit = null; s.editSet = null; s.confirmReset = false; s.pv = null; break;
       case "room": s.room = el.dataset.v; s.view = "room"; s.tab = "rooms"; s.edit = null; break;
       case "soll": {
         const r = d.rooms.find((x) => x.slug === el.dataset.room);
@@ -150,6 +153,15 @@ class FbhBalancePanel extends HTMLElement {
         this._call("set_valve", { valve: id, deg: s.editVal }); return;
       }
       case "cancel": s.edit = null; s.editSet = null; break;
+      case "pause": {
+        const r = d.rooms.find((x) => x.slug === el.dataset.v);
+        this._call("set_pause", { room: r.slug, paused: !r.paused, why: el.dataset.why || "" }); return;
+      }
+      case "keep-flow": this._call("set_settings", { settings: { keep_flow: !d.settings.keep_flow } }); return;
+      case "pv-save": {
+        const val = (s.pv ?? d.settings.pv_entity ?? "").trim(); s.pv = null;
+        this._call("set_settings", { settings: { pv_entity: val } }); return;
+      }
       case "foreign": {
         const r = d.rooms.find((x) => x.slug === el.dataset.v);
         this._call("set_foreign", { room: r.slug, foreign: !r.foreign }); return;
@@ -203,6 +215,7 @@ class FbhBalancePanel extends HTMLElement {
   }
 
   _statusText(r) {
+    if (r.status === "paused") return `Pausiert${r.paused && r.paused.why ? ": " + r.paused.why : ""}`;
     if (r.airing && r.status !== "adjust" && r.status !== "setup") return "Lüften erkannt, Messung pausiert";
     if (r.status === "measuring") {
       return `Messung läuft (${num(r.phase_hours, 0)} von ${num(this._s.data.settings.phase_hours, 0)} h)`;
@@ -244,8 +257,18 @@ class FbhBalancePanel extends HTMLElement {
         <div class="sub">${esc(todo.map((v) => `V${v.id} auf ${v.target_txt}`).join(" · "))}</div></div>
         <span class="pill">Öffnen</span>
       </button>` : "";
-    return `${this._tiles()}${hint}<div class="cap">Räume</div>${this._roomList()}
-      <div class="foot">Messung alle 5 min. Lüften, Abtauung und Warmwasser zählen nicht.</div>`;
+    return `${this._tiles()}${hint}${this._curveHint()}<div class="cap">Räume</div>${this._roomList()}
+      <div class="foot">Messung alle 5 min. Lüften, Abtauung, Warmwasser und pausierte Räume zählen nicht.</div>`;
+  }
+
+  // Mehrere Räume bei offenen Ventilen zu kalt: das ist die Heizkurve, kein Ventil.
+  _curveHint() {
+    const c = this._s.data.curve_hint || [];
+    if (!c.length) return "";
+    return `<div class="card"><div class="lbl" style="color:var(--amb)">Heizkurve</div>
+      <div>${c.length} Räume sind zu kalt, obwohl ihre Ventile offen sind.</div>
+      <div class="sub">${esc(c.map((x) => `${x.name} ${num(x.diff)} K`).join(" · "))}</div>
+      <div class="sub">Mehr als offen geht nicht. Entweder Heizkurve etwas steiler stellen oder Wunschtemperatur senken.</div></div>`;
   }
 
   // Drehscheibe: 0° oben, im Uhrzeigersinn = zudrehen. Zeigt Stellung jetzt, Ziel und den Drehweg.
@@ -332,8 +355,12 @@ class FbhBalancePanel extends HTMLElement {
       ${cur ? this._dial(cur.pos, s.editVal) : ""}
       <div class="editor">
         <button class="sq" data-a="step" data-v="-1" aria-label="22,5 Grad auf">−</button>
-        <div class="ev"><div class="big">${fmtU(s.editVal)}</div><div class="sub">${num(s.editVal, 1)}° ab offen</div></div>
+        <div class="ev"><div class="big">${fmtU(s.editVal)}</div><div class="sub">${num(s.editVal, 2).replace(/,?0+$/, "")}° ab offen</div></div>
         <button class="sq" data-a="step" data-v="1" aria-label="22,5 Grad zu">+</button>
+      </div>
+      <div class="acts half">
+        <button class="btn" data-a="step" data-v="-0.5">½ Raste auf</button>
+        <button class="btn" data-a="step" data-v="0.5">½ Raste zu</button>
       </div>
       <div class="acts">
         <button class="btn pri" data-a="save">Speichern</button>
@@ -353,7 +380,14 @@ class FbhBalancePanel extends HTMLElement {
           <div class="soll">${num(r.soll)} °C</div>
           <button class="sq" data-a="soll" data-room="${r.slug}" data-v="0.5" aria-label="0,5 Grad mehr">+</button>
         </div>`;
-    const canEval = r.soll !== null && !pending && r.status !== "nocalc" && r.ist !== null && !r.airing;
+    const canEval = r.soll !== null && !pending && r.status !== "nocalc" && r.ist !== null && !r.airing && !r.paused;
+    const since = r.paused ? new Date(r.paused.t).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
+    const pause = r.paused
+      ? `<div class="card"><div class="fine">Pausiert seit ${since}${r.paused.why ? " · " + esc(r.paused.why) : ""}</div>
+          <div class="sub">Werte dieses Raums zählen nicht. Empfehlungen gibt es erst nach dem Fortsetzen.</div>
+          <button class="btn pri wide" data-a="pause" data-v="${r.slug}">Fortsetzen</button></div>`
+      : `<div class="card"><div class="fine">Raum pausieren, wenn Messwerte nichts über die Heizung sagen</div>
+          <div class="chips">${["Fenster gekippt", "Gäste", "Anderes"].map((w) => `<button class="chip" data-a="pause" data-v="${r.slug}" data-why="${w}">${w}</button>`).join("")}</div></div>`;
     return `
       ${this._desktop ? "" : `<button class="back" data-a="view" data-v="home"><svg aria-hidden="true" width="10" height="16" viewBox="0 0 10 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1L2 8l6 7"/></svg>Übersicht</button>`}
       <div class="hero">
@@ -368,8 +402,9 @@ class FbhBalancePanel extends HTMLElement {
       ${vs.map((v) => this._valveRow(v)).join("")}
       ${pending > 1 ? `<button class="btn pri wide" data-a="apply" data-v="${r.slug}">Alle wie angezeigt eingestellt</button>` : ""}
       ${canEval ? `<button class="btn ${pending ? "" : "pri"} wide" data-a="evaluate" data-v="${r.slug}">Jetzt bewerten</button>` : ""}
+      ${pause}
       <label class="chk"><input type="checkbox" data-a="foreign" data-v="${r.slug}" ${r.foreign ? "checked" : ""}> Raum wird fremdbeheizt (Durchleitungen, Geräte). Zu warm bei geschlossenen Ventilen ist dann kein Fehler.</label>
-      <div class="foot">Stellung immer ab offen (Stift berührt). Bis 0 U + 292,5° sind die Ventile praktisch offen, geregelt wird ab 0 U + 315° in Schritten von 22,5°. Ob ein Ventil offen, gedrosselt oder zu ist, misst die App ca. 40 min nach dem Drehen am Rücklauf. Lüften und Abtauung werden erkannt und nicht bewertet. Alles wird protokolliert.</div>`;
+      <div class="foot">Stellung immer ab offen (Stift berührt). Bis 0 U + 292,5° sind die Ventile praktisch offen, geregelt wird ab 0 U + 315° in Schritten von 22,5°, eintragen lassen sich auch halbe Rasten. Ob ein Ventil offen, gedrosselt oder zu ist, misst die App am Rücklauf, sobald er nach dem Drehen ruhig ist. Lüften und Abtauung werden erkannt und nicht bewertet. Alles wird protokolliert.</div>`;
   }
 
   _valves() {
@@ -383,7 +418,7 @@ class FbhBalancePanel extends HTMLElement {
         <div class="vrow">
           <button class="row" data-a="edit" data-v="${v.id}">
             <div class="grow"><div class="t">V${v.id} <span class="sub">${esc(v.schild)}</span></div>
-            <div class="sub">${esc(roomName(v.room))}${v.excluded ? " · bewusst zu" : ""}${this._stateChip(v)}</div></div>
+            <div class="sub">${esc(roomName(v.room))}${v.excluded ? " · bewusst zu" : ""}${v.dir ? " · zuletzt " + v.dir + "gedreht" : ""}${this._stateChip(v)}</div></div>
             <div class="right"><div class="t">${esc(v.pos_txt)}</div><div class="fine">RL ${num(v.rl)} °C</div></div>
             ${CHEV}
           </button>
@@ -397,7 +432,7 @@ class FbhBalancePanel extends HTMLElement {
     const s = this._s;
     const d = s.data;
     const ranges = [[7, "7 Tage"], [30, "30 Tage"], [90, "90 Tage"], [0, "Alles"]];
-    const color = (t) => (t === "Auffällig" || t === "Grenze" || t === "Schließpunkt" || t === "Lüften" ? "var(--amb)" : t === "Empfehlung" ? "var(--acc)" : "var(--ink)");
+    const color = (t) => (t === "Auffällig" || t === "Grenze" || t === "Schließpunkt" || t === "Lüften" || t === "Heizkurve" ? "var(--amb)" : t === "Empfehlung" ? "var(--acc)" : "var(--ink)");
     const time = (iso) => new Date(iso).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
     return `
       <h2>Protokoll</h2>
@@ -405,7 +440,7 @@ class FbhBalancePanel extends HTMLElement {
         <div class="lbl">Exportieren</div>
         <div class="chips">${ranges.map(([v, l]) => `<button class="chip ${s.range === v ? "on" : ""}" data-a="range" data-v="${v}">${l}</button>`).join("")}</div>
         <button class="btn pri wide" data-a="export">Protokoll als CSV</button>
-        <div class="sub">Eine Datei: alle Änderungen und Hinweise plus Messwerte alle 10 min. Trennzeichen „;“, öffnet direkt in Excel.</div>
+        <div class="sub">Eine Datei: alle Änderungen und Hinweise plus Messwerte alle 5 min, auch von der Wärmepumpe. Trennzeichen „;“, öffnet direkt in Excel.</div>
       </div>
       <div class="card">
         <div class="lbl">Notiz</div>
@@ -440,6 +475,15 @@ class FbhBalancePanel extends HTMLElement {
       ${this._settingRow("travel_deg", "Stellweg (offen bis Anschlag)", `${fmtU(d.settings.travel_deg)} = ${num(d.settings.travel_deg, 0)}°`)}
       ${this._settingRow("tolerance", "Toleranz Raumtemperatur", `± ${num(d.settings.tolerance)} K`)}
       ${this._settingRow("phase_hours", "Dauer einer Messphase", `${num(d.settings.phase_hours, 0)} h`)}
+      <div class="card">
+        <label class="chk"><input type="checkbox" data-a="keep-flow" ${d.settings.keep_flow ? "checked" : ""}> Kreise nie ganz schließen. Der letzte Schritt bleibt eine halbe Raste vor zu, damit immer Wasser fließt.</label>
+      </div>
+      <div class="card">
+        <div class="lbl">PV-Leistung fürs Protokoll (optional)</div>
+        <input type="text" data-a="pv" value="${esc(s.pv ?? d.settings.pv_entity ?? "")}" placeholder="sensor.pv_leistung" autocapitalize="off" autocomplete="off" spellcheck="false" aria-label="Sensor für PV-Leistung">
+        <button class="btn wide" data-a="pv-save">Speichern</button>
+        <div class="sub">Wird nur mitgeschrieben, nicht geregelt. Leer lassen, wenn nicht gewünscht.</div>
+      </div>
       <div class="card">
         <div class="lbl">Schließpunkt je Ventil</div>
         <div class="sub">Ab dieser Stellung ist das Ventil zu. „gemessen“ = am Rücklauf erkannt, sonst Annahme.</div>
@@ -491,12 +535,14 @@ class FbhBalancePanel extends HTMLElement {
     }
     const scrollY = root.querySelector(".scroll")?.scrollTop || 0;
     const focusNote = root.activeElement && root.activeElement.dataset && root.activeElement.dataset.a === "note";
+    const focusPv = root.activeElement && root.activeElement.dataset && root.activeElement.dataset.a === "pv";
     root.innerHTML = `<style>${CSS}</style><div class="wrap">${header}<div class="scroll">${body}</div></div>`;
     const sc = root.querySelector(".scroll");
     if (sc) sc.scrollTop = scrollY;
     const mb = root.querySelector("ha-menu-button");
     if (mb) { mb.hass = this._hass; mb.narrow = this._narrow; }
     if (focusNote) { const t = root.querySelector("textarea"); if (t) { t.focus(); t.selectionStart = t.selectionEnd = t.value.length; } }
+    if (focusPv) { const t = root.querySelector('input[data-a="pv"]'); if (t) { t.focus(); t.selectionStart = t.selectionEnd = t.value.length; } }
   }
 }
 
@@ -566,7 +612,9 @@ button.card{text-align:left}
 .chip{flex:1;border:1px solid var(--hair);background:var(--card);border-radius:9999px;min-height:44px;font-size:.875rem}
 .chip.on{border:2px solid var(--acc-focus);font-weight:600}
 :host(.dark) .chip.on{color:var(--ink)}
-textarea{width:100%;box-sizing:border-box;border-radius:11px;border:1px solid var(--hair);background:var(--pearl);color:inherit;font:inherit;padding:10px 12px}
+textarea,input[type=text]{width:100%;box-sizing:border-box;border-radius:11px;border:1px solid var(--hair);background:var(--pearl);color:inherit;font:inherit;padding:10px 12px}
+.acts.half{margin-top:8px}
+.acts.half .btn{flex:1;padding:8px 12px;font-size:.875rem}
 .entry{padding:12px 16px;border-top:1px solid var(--hair);font-size:.875rem;line-height:1.43}
 .err{background:var(--err);color:#fff;border-radius:18px;padding:12px 16px;margin-bottom:12px}
 .chk{display:flex;gap:12px;align-items:center;padding:10px 4px;font-size:.875rem;line-height:1.43;min-height:44px}
