@@ -40,6 +40,8 @@ from .const import (
     FILE_DIR,
     FILE_LOG,
     FINE_DEG,
+    LEARN_STEADY_K,
+    LEARN_WINDOW_MIN,
     LOG_KEEP,
     OPEN_MAX,
     ROOM_BY_SLUG,
@@ -81,6 +83,8 @@ SETTLE_MIN = 40            # so lange nach dem Drehen wird der Zustand nicht bew
 LEARN_MIN = 60             # so lange muss ein Ventil stehen, bevor ein Schließpunkt gelernt wird
 CURVE_SETTLE_HOURS = 12    # so lange muss ein Raum mit offenen Ventilen Zeit gehabt haben, bevor er für die Heizkurve zählt
 PV_ENTITY = re.compile(r"^[a-z_]+\.[a-z0-9_]+$")
+KNX_ENTITY = re.compile(r"^(number|input_number)\.[a-z0-9_]+$")
+PCT_TOL = 1.5              # so weit darf der gemeldete Stellwert vom gesetzten abweichen (1 Byte = 0,4 %)
 CLOSED_F = 0.7             # ab diesem Anteil gilt ein Kreis als zu
 OPEN_F = 0.35              # darunter fließt sicher noch Wasser
 
@@ -127,7 +131,7 @@ class Manager:
         data: dict[str, Any] = stored or {}
         settings = data.setdefault("settings", {})
         for key, val in DEFAULT_SETTINGS.items():
-            settings.setdefault(key, list(val) if isinstance(val, list) else val)
+            settings.setdefault(key, list(val) if isinstance(val, list) else dict(val) if isinstance(val, dict) else val)
         for old in ("k_exp", "k_range", "ref_outdoor"):
             settings.pop(old, None)
         for old in ("kennlinie", "room_factor", "bias_hint"):
@@ -169,6 +173,9 @@ class Manager:
         data.setdefault("paused", {})
         data.setdefault("dir", {})
         data.setdefault("curve_hint", 0)
+        data.setdefault("learn", {})
+        data.setdefault("curve", {})
+        data.setdefault("knx_last", {})
         old_version = data.get("version")
         if old_version in ("0.3.0", "0.3.1") and close.get("7") == 337.5:
             # 07.12.2026 23:47 nach 40 min falsch gelernt: der Rücklauf von V7 stieg noch
@@ -181,10 +188,10 @@ class Manager:
         elif updated or "target_init" not in data:
             self.log(
                 "System", None,
-                f"Version {VERSION}: Halbe Rasten (11,25°) eintragbar. Räume lassen sich pausieren. Kreise werden "
-                f"nicht mehr ganz geschlossen (abschaltbar). Schließpunkt wird erst gelernt, wenn der Rücklauf ruhig "
-                f"ist. Bewertung nach den letzten {EVAL_HOURS} h. Protokoll alle {DATA_LOG_MINUTES} min mit Werten der "
-                f"Wärmepumpe. Stellungen, Wunschtemperaturen und Gelerntes bleiben erhalten.",
+                f"Version {VERSION}: Ventile mit KNX-Stellantrieb. Unter Ventile je Ventil den Regler aus Home "
+                f"Assistant eintragen, dann stellt die App den Stellwert in Prozent und kann einen Lernlauf fahren "
+                f"(Stellwert stufenweise, gemessen wird der Rücklauf). Handventile bleiben wie bisher. "
+                f"Stellungen, Wunschtemperaturen und Gelerntes bleiben erhalten.",
             )
         data["target_init"] = True
 
@@ -272,8 +279,23 @@ class Manager:
             return None
         return self._num(temp[: -len("temperature")] + "humidity")
 
+    def knx_entity(self, v: int) -> str | None:
+        return (self.settings.get("knx") or {}).get(str(v)) or None
+
+    def is_knx(self, v: int) -> bool:
+        return self.knx_entity(v) is not None
+
+    def pct(self, v: int) -> float | None:
+        """Stellwert in percent as the actuator reports it, None for hand valves."""
+        return self._num(self.knx_entity(v))
+
+    def room_knx(self, slug: str) -> bool:
+        """All valves of the room that count are driven by actuators: no hand recommendations."""
+        own = [v for v in ROOM_BY_SLUG[slug]["valves"] if v not in self.excluded()]
+        return bool(own) and all(self.is_knx(v) for v in own)
+
     def target(self, v: int) -> float | None:
-        if v in self.excluded():
+        if v in self.excluded() or self.is_knx(v):
             return None
         return float(self.data["target"][str(v)])
 
@@ -312,6 +334,9 @@ class Manager:
             head += [f"{r['slug']}_{x}" for x in ("feuchte", "status", "pause", "lueften", "mittel")]
         for v in VALVES:
             head += [f"V{v}_zustand", f"V{v}_schliesspunkt", f"V{v}_richtung"]
+        # ab 0.4.0
+        for v in VALVES:
+            head += [f"V{v}_modus", f"V{v}_stellwert", f"V{v}_lernstufe"]
         return head
 
     def _snapshot_cols(self) -> list[str]:
@@ -340,6 +365,10 @@ class Manager:
             key = str(v)
             row += [_de(self.data["fstate"].get(key), 2), _deg(self.data["close_at"].get(key)),
                     self.data["dir"].get(key, "")]
+        for v in VALVES:
+            st = self.data["learn"].get(str(v))
+            row += ["knx" if self.is_knx(v) else "hand", _de(self.pct(v), 0),
+                    str(st["steps"][st["i"]]) if st else ""]
         return row
 
     def log(self, typ: str, slug: str | None, text: str, valve: int | None = None,
@@ -422,7 +451,9 @@ class Manager:
         self.data["fstate"].pop(str(v), None)
         self._reset_phase(slug)
         self.data["room_note"].pop(slug, None)
-        if target is None:
+        if self.is_knx(v):
+            note = "Ventil mit Stellantrieb, Handstellung nur notiert"
+        elif target is None:
             note = "bewusst zu, ohne Empfehlung"
         elif target == deg:
             note = "wie empfohlen"
@@ -545,7 +576,8 @@ class Manager:
         self._save()
 
     def set_settings(self, values: dict[str, Any]) -> None:
-        allowed = {"travel_deg": (180.0, 1440.0), "tolerance": (0.1, 1.5), "phase_hours": (6.0, 168.0)}
+        allowed = {"travel_deg": (180.0, 1440.0), "tolerance": (0.1, 1.5), "phase_hours": (6.0, 168.0),
+                   "learn_min": (20, 240), "learn_max": (20, 480)}
         changes = []
         for key, val in values.items():
             if key == "keep_flow":
@@ -554,19 +586,225 @@ class Manager:
                 val = str(val or "").strip().lower()
                 if val and not PV_ENTITY.match(val):
                     raise ValueError("Sensor bitte als entity_id angeben, z. B. sensor.pv_leistung")
+            elif key == "learn_steps":
+                if isinstance(val, str):
+                    val = [x for x in re.split(r"[\s,;/]+", val.replace("%", " ")) if x]
+                try:
+                    val = [int(round(float(x))) for x in val]
+                except (TypeError, ValueError) as err:
+                    raise ValueError("Stufen bitte als Zahlen angeben, z. B. 100, 70, 50, 30") from err
+                if not 2 <= len(val) <= 8 or any(not 0 <= x <= 100 for x in val) or len(set(val)) != len(val):
+                    raise ValueError("2 bis 8 verschiedene Stufen zwischen 0 und 100 %")
             elif key in allowed:
                 lo, hi = allowed[key]
                 val = min(max(float(val), lo), hi)
                 if key == "travel_deg":
                     val = round_step(val)
+                elif key in ("learn_min", "learn_max"):
+                    val = int(round(val / 10) * 10)
             else:
                 raise ValueError(f"Unbekannte Einstellung {key}")
             if self.settings.get(key) != val:
                 changes.append(f"{key}: {self.settings.get(key)} → {val}")
                 self.settings[key] = val
+        if self.settings["learn_max"] < self.settings["learn_min"]:
+            self.settings["learn_max"] = self.settings["learn_min"]
         if changes:
             self.log("Einstellung", None, ", ".join(changes))
             self._save()
+
+    # ------------------------------------------------------------ KNX valves
+
+    def set_knx(self, v: int, entity: str | None) -> None:
+        """Hand valve <-> valve with actuator. The entity is the number in Home Assistant that sets the percent."""
+        if v not in VALVES:
+            raise ValueError(f"Unbekanntes Ventil {v}")
+        entity = str(entity or "").strip().lower()
+        if entity and not KNX_ENTITY.match(entity):
+            raise ValueError("Regler bitte als entity_id angeben, z. B. number.v7_thea_stellgrosse")
+        knx = dict(self.settings.get("knx") or {})
+        key = str(v)
+        if (knx.get(key) or "") == entity:
+            return
+        if entity and entity in knx.values():
+            raise ValueError("Dieser Regler ist schon einem anderen Ventil zugeordnet")
+        if key in self.data["learn"]:
+            self.stop_learning(v, "Regler geändert")
+        slug = VALVES[v]["room"]
+        if entity:
+            knx[key] = entity
+            text = f"V{v} hat jetzt einen Stellantrieb ({entity}). Gestellt wird in Prozent, keine Hand-Empfehlung mehr."
+        else:
+            knx.pop(key, None)
+            self.data["target"][key] = self.pos(v)
+            text = f"V{v} ist wieder ein Handventil."
+        self.settings["knx"] = knx
+        self.data["knx_last"].pop(key, None)
+        self.data["fstate"].pop(key, None)
+        self.data["chk"].pop(key, None)
+        self._reset_phase(slug)
+        self.data["room_note"].pop(slug, None)
+        self.data["room_status"].pop(slug, None)
+        self.log("Einstellung", slug, text, valve=v)
+        self._save()
+
+    def _send_pct(self, v: int, pct: float) -> None:
+        entity = self.knx_entity(v)
+        if entity is None:
+            return
+        self.data["knx_last"][str(v)] = float(pct)
+
+        async def _do() -> None:
+            try:
+                await self.hass.services.async_call(
+                    entity.split(".")[0], "set_value", {"entity_id": entity, "value": float(pct)}, blocking=True
+                )
+            except Exception as err:  # noqa: BLE001 - whatever the number integration raises ends up in the protocol
+                self.log("Auffällig", VALVES[v]["room"],
+                         f"V{v}: Stellwert {pct:.0f} % ließ sich nicht setzen ({entity}): {err}", valve=v)
+
+        self.hass.async_create_task(_do(), name=f"{DOMAIN}_pct_{v}")
+
+    def set_pct(self, v: int, pct: float) -> None:
+        """Set the actuator of a valve to a percent value by hand."""
+        if v not in VALVES or not self.is_knx(v):
+            raise ValueError(f"V{v} hat keinen Stellantrieb")
+        if str(v) in self.data["learn"]:
+            raise ValueError("Lernlauf läuft: erst stoppen")
+        pct = float(min(max(round(float(pct)), 0), 100))
+        old = self.pct(v)
+        if old is not None and abs(old - pct) < 0.5:
+            return
+        self._send_pct(v, pct)
+        self.data["changed"][str(v)] = dt_util.utcnow().isoformat()
+        self.log("Stellwert", VALVES[v]["room"], f"V{v}: {_de(old, 0) or '–'} → {pct:.0f} %", valve=v,
+                 before=_de(old, 0), after=f"{pct:.0f}")
+        self._save()
+
+    def start_learning(self, v: int) -> None:
+        """Step the actuator through the configured values and record what the return does at each."""
+        if v not in VALVES or not self.is_knx(v):
+            raise ValueError(f"V{v} hat keinen Stellantrieb")
+        key = str(v)
+        if key in self.data["learn"]:
+            return
+        prev = self.pct(v)
+        if prev is None:
+            raise ValueError(f"Der Regler {self.knx_entity(v)} liefert keinen Wert")
+        steps = [int(x) for x in self.settings["learn_steps"]]
+        now = dt_util.utcnow()
+        slug = VALVES[v]["room"]
+        self.data["learn"][key] = {
+            "start": now.isoformat(), "prev": prev, "steps": steps, "i": 0, "t": now.isoformat(), "calm": 0,
+            "ist0": self.ist(slug), "res": [],
+        }
+        self.data["curve"].pop(key, None)
+        self._send_pct(v, steps[0])
+        self.data["changed"][key] = now.isoformat()
+        self.log("Lernlauf", slug,
+                 f"V{v}: Lernlauf gestartet. Stufen {' → '.join(str(x) for x in steps)} %, je Stufe "
+                 f"{self.settings['learn_min']} bis {self.settings['learn_max']} min Heizbetrieb, weiter sobald der "
+                 f"Rücklauf ruhig ist. Danach zurück auf {prev:.0f} %.", valve=v, before=_de(prev, 0))
+        self._save()
+
+    def stop_learning(self, v: int, why: str = "gestoppt") -> None:
+        key = str(v)
+        st = self.data["learn"].pop(key, None)
+        if st is None:
+            return
+        self.data["curve"][key] = {"t": dt_util.utcnow().isoformat(), "done": False, "steps": st["res"]}
+        self._send_pct(v, st["prev"])
+        self.data["changed"][key] = dt_util.utcnow().isoformat()
+        self.log("Lernlauf", VALVES[v]["room"],
+                 f"V{v}: Lernlauf {why} bei {st['steps'][st['i']]} % (Stufe {st['i'] + 1} von {len(st['steps'])}). "
+                 f"Zurück auf {st['prev']:.0f} %.", valve=v, after=_de(st["prev"], 0))
+        self._save()
+
+    def _learn_tick(self, now: datetime) -> None:
+        """One sample of every running learning run."""
+        lo, hi = int(self.settings["learn_min"]), int(self.settings["learn_max"])
+        sample = self._buffer[-1] if self._buffer else None
+        for key in list(self.data["learn"]):
+            st = self.data["learn"][key]
+            v = int(key)
+            slug = VALVES[v]["room"]
+            if not self.is_knx(v):
+                del self.data["learn"][key]
+                continue
+            pct = st["steps"][st["i"]]
+            cur = self.pct(v)
+            if cur is None or abs(cur - pct) > PCT_TOL:
+                self._send_pct(v, pct)      # Neustart oder von außen verstellt: Stufe wieder herstellen
+                continue
+            tick = dt_util.parse_datetime(st.get("tick") or "")
+            if tick is not None and (now - tick).total_seconds() < 60:
+                continue                    # dieselbe Messung zählt nur einmal
+            st["tick"] = now.isoformat()
+            if sample and sample["calm"]:
+                st["calm"] += 1
+            t0 = dt_util.parse_datetime(st["t"]) or now
+            calm_min = st["calm"] * SAMPLE_MINUTES
+            wall_min = (now - t0).total_seconds() / 60
+            if calm_min < lo and wall_min < 3 * hi:
+                continue
+            win = timedelta(minutes=LEARN_WINDOW_MIN)
+            calm = [s for s in self._buffer if s["calm"] and s["t"] > t0]
+            last = [s for s in calm if s["t"] > now - win]
+            prev = [s for s in calm if now - 2 * win < s["t"] <= now - win]
+            rl_last = self._mean([s["rl"][v] for s in last])
+            rl_prev = self._mean([s["rl"][v] for s in prev])
+            steady = (len(last) >= 2 and len(prev) >= 2 and rl_last is not None and rl_prev is not None
+                      and abs(rl_last - rl_prev) < LEARN_STEADY_K)
+            if not steady and calm_min < hi and wall_min < 3 * hi:
+                continue
+            rl = rl_last if rl_last is not None else self.rl(v)
+            vl = self._mean([s["vl"] for s in last]) if last else self.vl()
+            ist = self.ist(slug)
+            trend = None
+            if ist is not None and st.get("ist0") is not None and wall_min >= 30:
+                trend = round((ist - st["ist0"]) / (wall_min / 60), 2)
+            res = {
+                "pct": pct, "rl": None if rl is None else round(rl, 2),
+                "sp": None if rl is None or vl is None else round(vl - rl, 2),
+                "ist": ist, "trend": trend, "min": int(round(wall_min)), "steady": steady,
+            }
+            st["res"].append(res)
+            self.log("Lernlauf", slug,
+                     f"V{v} bei {pct} %: Rücklauf {_de(res['rl'])} °C, Spreizung {_de(res['sp'])} K, Raum {_de(ist)} °C"
+                     f"{'' if trend is None else f' ({trend:+.2f} K/h)'.replace('.', ',')}. "
+                     f"{'Ruhig' if steady else 'Noch nicht ruhig'} nach {res['min']} min.", valve=v, after=str(pct))
+            if st["i"] + 1 < len(st["steps"]):
+                st["i"] += 1
+                st["t"], st["calm"], st["ist0"] = now.isoformat(), 0, ist
+                self._send_pct(v, st["steps"][st["i"]])
+                self.data["changed"][key] = now.isoformat()
+                continue
+            del self.data["learn"][key]
+            self.data["curve"][key] = {"t": now.isoformat(), "done": True, "steps": st["res"]}
+            self._send_pct(v, st["prev"])
+            self.data["changed"][key] = now.isoformat()
+            table = " · ".join(f"{r['pct']} % → {_de(r['rl'])} °C" for r in st["res"])
+            self.log("Lernlauf", slug, f"V{v}: Lernlauf fertig. Rücklauf je Stellwert: {table}. "
+                                       f"Zurück auf {st['prev']:.0f} %.", valve=v, after=_de(st["prev"], 0))
+
+    def _watch_knx(self) -> None:
+        """A percent value changed outside the app (slider in Home Assistant) belongs into the protocol too."""
+        last = self.data["knx_last"]
+        for v in VALVES:
+            key = str(v)
+            if not self.is_knx(v):
+                last.pop(key, None)
+                continue
+            cur = self.pct(v)
+            if cur is None:
+                continue
+            old = last.get(key)
+            last[key] = cur
+            if old is not None and abs(cur - old) > PCT_TOL and key not in self.data["learn"]:
+                self.data["changed"][key] = dt_util.utcnow().isoformat()
+                self.log("Stellwert", VALVES[v]["room"],
+                         f"V{v}: {old:.0f} → {cur:.0f} % (außerhalb der App gestellt)", valve=v,
+                         before=f"{old:.0f}", after=f"{cur:.0f}")
 
     def reset_learning(self) -> None:
         self.data["close_at"] = {str(v): CLOSE_SEED.get(v) for v in VALVES}
@@ -643,7 +881,7 @@ class Manager:
             soll = self.data["soll"].get(slug)
             if soll is None or self.paused(slug) or self.airing(slug):
                 continue
-            own = [v for v in r["valves"] if v not in self.excluded()]
+            own = [v for v in r["valves"] if v not in self.excluded() and not self.is_knx(v)]
             if not own or any(self.pos(v) > open_top(self.close_at(v)) for v in own):
                 continue
             if not all(self._stable(v, dt_util.utcnow(), CURVE_SETTLE_HOURS * 60) for v in own):
@@ -717,6 +955,10 @@ class Manager:
         status = self.data["room_status"]
         if soll is None:
             status[slug] = "setup"
+            self._reset_phase(slug)
+            return
+        if self.room_knx(slug):
+            status[slug] = "knx"
             self._reset_phase(slug)
             return
         if not self.has_calc(slug):
@@ -830,6 +1072,7 @@ class Manager:
         rl_before = {v: self._mean([s["rl"][v] for s in earlier]) for v in VALVES} if len(earlier) >= 2 else {}
         sp = {v: vl - r for v, r in rl.items() if r is not None}
         offs = self.data["offs"]
+        sp = {v: x for v, x in sp.items() if not self.is_knx(v)}   # getaktete Kreise sagen nichts über Handstellungen
         ref = [v for v in sp if self.pos(v) <= OPEN_MAX and self._stable(v, now, SETTLE_MIN)]
         if len(ref) < 3:
             # kaum noch offene Kreise: die drei wärmsten ruhigen Rückläufe sind der Vergleich
@@ -989,6 +1232,8 @@ class Manager:
             "ist": {r["slug"]: self.ist(r["slug"]) for r in ROOMS},
             "air": set(self.data["air"]),
         })
+        self._watch_knx()
+        self._learn_tick(now)
         self._process_checks(now)
         self._measure_states(now)
         out = self.outdoor()
@@ -1019,6 +1264,18 @@ class Manager:
 
     # -------------------------------------------------------------- snapshot
 
+    def _learn_view(self, v: int, now: datetime) -> dict[str, Any] | None:
+        st = self.data["learn"].get(str(v))
+        if st is None:
+            return None
+        t0 = dt_util.parse_datetime(st["t"]) or now
+        return {
+            "i": st["i"], "n": len(st["steps"]), "pct": st["steps"][st["i"]], "steps": st["steps"],
+            "min": int((now - t0).total_seconds() / 60), "calm": st["calm"] * SAMPLE_MINUTES,
+            "lo": self.settings["learn_min"], "hi": self.settings["learn_max"], "res": st["res"],
+            "prev": st["prev"],
+        }
+
     def snapshot(self) -> dict[str, Any]:
         now = dt_util.utcnow()
         ex = self.excluded()
@@ -1044,6 +1301,8 @@ class Manager:
                     "close_at": close, "close_txt": fmt_u(close),
                     "close_learned": self.data["close_at"].get(str(v)) is not None,
                     "dir": self.data["dir"].get(str(v)),
+                    "knx": self.knx_entity(v), "pct": self.pct(v),
+                    "learn": self._learn_view(v, now), "curve": self.data["curve"].get(str(v)),
                 }
             )
         rooms = []
@@ -1055,7 +1314,9 @@ class Manager:
                 start = dt_util.parse_datetime(ph["start"]) or now
                 hours = max(0.0, round((now - start).total_seconds() / 3600, 1))
             st = self.data["room_status"].get(slug)
-            if self.data["soll"].get(slug) is None:
+            if self.room_knx(slug):
+                st = "knx"
+            elif self.data["soll"].get(slug) is None:
                 st = "setup"
             elif not self.has_calc(slug):
                 st = "nocalc"

@@ -20,6 +20,17 @@ Abgleich-Helfer für die Fußbodenheizung Südwall 84 (16 Kreise, Ventile von Ha
 - **Protokoll:** eine Datei `/config/fbh_smart_balance/protokoll.csv`. Jede Zeile (Änderung, Empfehlung, Hinweis, Messung alle 5 min) enthält alle Raumtemperaturen, Rückläufe, Spreizungen, Stellungen und Ziele. Dazu Werte der Wärmepumpe (Wärmeleistung, Strom, Leistungsanforderung, Rücklauf, Spreizung, Vorlauf-Soll, Verdampfung, Warmwasser), ein zweiter Außenfühler, optional PV-Leistung, je Raum Luftfeuchte, Status, Pause, Lüften und Mittel der Messphase, je Ventil gemessener Zustand, Schließpunkt und Drehrichtung sowie Rechenwerte der App. Neue Spalten stehen immer hinten, ältere Zeilen bleiben unverändert. Export als CSV (Excel, Trennzeichen `;`) aus der App.
 - Eigene Seite „FBH Balance“ in der Seitenleiste, Ansicht für Handy und PC. Eigenes, ruhiges Erscheinungsbild (Systemschrift, ein Akzentblau, Karten ohne Schatten), hell oder dunkel je nach Home-Assistant-Thema.
 
+## Ventile mit Stellantrieb (ab 0.4.0)
+
+Ein Ventil mit Stellantrieb (z. B. thermischer Antrieb an einem KNX-Heizungsaktor) wird in Prozent gestellt statt von Hand gedreht.
+
+- Voraussetzung: In Home Assistant gibt es je Ventil einen Regler (`number.…`), der den Stellwert 0–100 % an den Aktor schickt und dessen Status zurückliest.
+- Unter **Ventile** das Ventil antippen und bei **Stellantrieb (KNX)** die `entity_id` des Reglers eintragen. Leer speichern macht es wieder zum Handventil.
+- Im Raum zeigt das Ventil dann den Stellwert. **Stellwert ändern** setzt ihn, **Lernlauf starten** fährt die eingestellten Stufen ab (Standard 100 → 70 → 50 → 30 %).
+- Je Stufe wird gewartet, bis der Rücklauf ruhig ist: mindestens 40, höchstens 120 Minuten Heizbetrieb. Abtauung und Warmwasser zählen nicht. Danach steht wieder der Stellwert von vorher.
+- Ergebnis je Stufe: Rücklauf, Spreizung, Raumtemperatur und deren Trend. Es steht im Raum, im Protokoll und im Export (`V…_modus`, `V…_stellwert`, `V…_lernstufe`).
+- Räume, deren Ventile alle einen Stellantrieb haben, bekommen keine Hand-Empfehlungen mehr. Geregelt wird in dieser Version noch nicht.
+
 ## Installation (HACS)
 
 1. HACS → ⋮ → **Benutzerdefinierte Repositories** → URL dieses Repos, Typ **Integration** → Hinzufügen.

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "fbh_smart_balance"
-VERSION = "0.3.2"
+VERSION = "0.4.0"
 
 CONF_VL = "vl_entity"
 CONF_OUTDOOR = "outdoor_entity"
@@ -42,6 +42,8 @@ TREND_WAIT_HOURS = 2        # ... um diese Zeit
 TREND_MAX_WAITS = 12        # ... höchstens so oft
 STEADY_K = 0.3              # Rücklauf gilt als ruhig, wenn er sich in 30 min um weniger ändert
 CURVE_HINT_ROOMS = 2        # so viele Räume mit offenen Ventilen zu kalt = Hinweis auf die Heizkurve
+LEARN_STEADY_K = 0.2        # Lernlauf: Rücklauf gilt als ruhig, wenn sich sein Mittel so wenig ändert ...
+LEARN_WINDOW_MIN = 20       # ... zwischen zwei aufeinanderfolgenden Fenstern dieser Länge
 
 DEFAULT_SETTINGS: dict = {
     "travel_deg": 630.0,        # Stellweg: Stift berührt (offen) bis Anschlag = 1 U + 270°
@@ -53,6 +55,10 @@ DEFAULT_SETTINGS: dict = {
     "foreign": [],              # Räume mit Fremdwärme (Durchleitungen, Geräte)
     "keep_flow": True,          # Kreise nie ganz schließen: letzter Schritt bleibt eine halbe Raste vor zu
     "pv_entity": "",            # optional: PV-Leistung oder Einstrahlung für das Protokoll
+    "knx": {},                  # Ventil -> Regler in Home Assistant (number.…), der den Stellantrieb in % stellt
+    "learn_steps": [100, 70, 50, 30],  # Lernlauf: Stellwerte in dieser Reihenfolge
+    "learn_min": 40,            # Minuten Heizbetrieb je Stufe mindestens
+    "learn_max": 120,           # ... und höchstens, wenn der Rücklauf nicht zur Ruhe kommt
 }
 
 # Gemessene Schließpunkte (Test 06.12.2026). Weitere lernt die App selbst.

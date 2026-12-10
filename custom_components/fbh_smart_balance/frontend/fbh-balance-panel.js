@@ -21,6 +21,7 @@ const STATUS = {
   foreign: ["Fremdbeheizt", "var(--mut)", 5],
   paused: ["Pausiert", "var(--mut)", 5],
   nocalc: ["Keine Empfehlung", "var(--mut)", 5],
+  knx: ["Stellantrieb", "var(--mut)", 4],
   ok: ["Passt", "var(--ink)", 4],
 };
 const CHEV = `<svg class="chev" aria-hidden="true" width="8" height="14" viewBox="0 0 8 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l6 6-6 6"/></svg>`;
@@ -39,12 +40,15 @@ class FbhBalancePanel extends HTMLElement {
     this._s = {
       data: null, view: "home", room: null, layout: "auto", range: 7,
       edit: null, editVal: 0, note: "", error: "", tab: "rooms", confirmReset: false, editSet: null, pv: null,
+      knx: null, steps: null, pct: null,
     };
     try { this._s.layout = localStorage.getItem("fbh_balance_layout") || "auto"; } catch (e) { /* ignore */ }
     this.shadowRoot.addEventListener("click", (ev) => this._onClick(ev));
     this.shadowRoot.addEventListener("input", (ev) => {
       if (ev.target.dataset.a === "note") this._s.note = ev.target.value;
       if (ev.target.dataset.a === "pv") this._s.pv = ev.target.value;
+      if (ev.target.dataset.a === "knx") this._s.knx = ev.target.value;
+      if (ev.target.dataset.a === "steps") this._s.steps = ev.target.value;
     });
   }
 
@@ -92,7 +96,8 @@ class FbhBalancePanel extends HTMLElement {
     this._render();
   }
 
-  _load() { if (this._s.edit === null && this._s.editSet === null && this._s.pv === null) this._call("state"); }
+  _load() { const s = this._s;
+    if (s.edit === null && s.editSet === null && s.pv === null && s.knx === null && s.steps === null && s.pct === null) this._call("state"); }
 
   async _download() {
     try {
@@ -125,9 +130,23 @@ class FbhBalancePanel extends HTMLElement {
         s.layout = el.dataset.v;
         try { localStorage.setItem("fbh_balance_layout", s.layout); } catch (e) { /* ignore */ }
         break;
-      case "view": s.view = el.dataset.v; s.edit = null; s.editSet = null; s.confirmReset = false; s.pv = null; break;
-      case "tab": s.tab = el.dataset.v; s.edit = null; s.editSet = null; s.confirmReset = false; s.pv = null; break;
-      case "room": s.room = el.dataset.v; s.view = "room"; s.tab = "rooms"; s.edit = null; break;
+      case "view": s.view = el.dataset.v; s.edit = null; s.editSet = null; s.confirmReset = false; s.pv = null; s.knx = null; s.steps = null; s.pct = null; break;
+      case "tab": s.tab = el.dataset.v; s.edit = null; s.editSet = null; s.confirmReset = false; s.pv = null; s.knx = null; s.steps = null; s.pct = null; break;
+      case "room": s.room = el.dataset.v; s.view = "room"; s.tab = "rooms"; s.edit = null; s.pct = null; break;
+      case "pct-edit": { const id = Number(el.dataset.v); s.pct = { id, val: Math.round(valve(id).pct ?? 0) }; break; }
+      case "pct-step": s.pct.val = Math.min(100, Math.max(0, s.pct.val + Number(el.dataset.v))); break;
+      case "pct-cancel": s.pct = null; break;
+      case "pct-save": { const p = s.pct; s.pct = null; this._call("set_pct", { valve: p.id, pct: p.val }); return; }
+      case "learn": this._call("learn", { valve: Number(el.dataset.v), run: el.dataset.run === "1" }); return;
+      case "knx-save": {
+        const id = Number(el.dataset.v);
+        const val = (s.knx ?? valve(id).knx ?? "").trim(); s.knx = null; s.edit = null;
+        this._call("set_knx", { valve: id, entity: val }); return;
+      }
+      case "steps-save": {
+        const val = (s.steps ?? d.settings.learn_steps.join(", ")).trim(); s.steps = null;
+        this._call("set_settings", { settings: { learn_steps: val } }); return;
+      }
       case "soll": {
         const r = d.rooms.find((x) => x.slug === el.dataset.room);
         const cur = r.soll ?? 20;
@@ -140,6 +159,7 @@ class FbhBalancePanel extends HTMLElement {
       case "evaluate": this._call("evaluate_room", { room: el.dataset.v }); return;
       case "edit": {
         const id = Number(el.dataset.v);
+        s.knx = null;
         if (s.edit === id) { s.edit = null; break; }
         s.edit = id; s.editVal = valve(id).pos; break;
       }
@@ -152,7 +172,7 @@ class FbhBalancePanel extends HTMLElement {
         const id = s.edit; s.edit = null;
         this._call("set_valve", { valve: id, deg: s.editVal }); return;
       }
-      case "cancel": s.edit = null; s.editSet = null; break;
+      case "cancel": s.edit = null; s.editSet = null; s.knx = null; break;
       case "pause": {
         const r = d.rooms.find((x) => x.slug === el.dataset.v);
         this._call("set_pause", { room: r.slug, paused: !r.paused, why: el.dataset.why || "" }); return;
@@ -180,7 +200,7 @@ class FbhBalancePanel extends HTMLElement {
       case "set-edit": s.editSet = el.dataset.v; s.editVal = d.settings[el.dataset.v]; break;
       case "set-step": {
         const k = s.editSet;
-        const inc = k === "travel_deg" ? STEP : k === "tolerance" ? 0.1 : 6;
+        const inc = k === "travel_deg" ? STEP : k === "tolerance" ? 0.1 : k.startsWith("learn_") ? 10 : 6;
         s.editVal = Math.round((s.editVal + Number(el.dataset.v) * inc) * 10) / 10;
         break;
       }
@@ -215,6 +235,11 @@ class FbhBalancePanel extends HTMLElement {
   }
 
   _statusText(r) {
+    if (r.status === "knx") {
+      const run = r.valves.map((id) => this._s.data.valves.find((v) => v.id === id)).filter((v) => v.learn);
+      if (run.length) return `Lernlauf läuft: ${run.map((v) => `V${v.id} bei ${v.learn.pct} %`).join(" · ")}`;
+      return "Stellantrieb, Stellwert in Prozent";
+    }
     if (r.status === "paused") return `Pausiert${r.paused && r.paused.why ? ": " + r.paused.why : ""}`;
     if (r.airing && r.status !== "adjust" && r.status !== "setup") return "Lüften erkannt, Messung pausiert";
     if (r.status === "measuring") {
@@ -327,8 +352,54 @@ class FbhBalancePanel extends HTMLElement {
     return ` <span class="chipst" style="color:${c}">gemessen: ${v.state}</span>`;
   }
 
+  _curveTable(steps) {
+    if (!steps || !steps.length) return "";
+    return steps.map((r) => `<div class="line sub"><span class="nw">${r.pct} %</span><span class="rt">RL ${num(r.rl)} °C · Spreizung ${num(r.sp)} K · ${r.min} min${r.steady ? "" : " · nicht ruhig"}</span></div>`).join("");
+  }
+
+  // Ventil mit Stellantrieb: Stellwert in Prozent, Lernlauf.
+  _knxRow(v) {
+    const s = this._s;
+    const L = v.learn;
+    let body;
+    if (L) {
+      body = `
+        <div class="lbl" style="margin-top:10px;color:var(--acc)">Lernlauf · Stufe ${L.i + 1} von ${L.n} · ${L.pct} %</div>
+        <div class="sub">${L.min} min in dieser Stufe, davon ${L.calm} min Heizbetrieb. Weiter nach ${L.lo} min, sobald der Rücklauf ruhig ist, spätestens nach ${L.hi} min.</div>
+        <div class="sub">Stufen: ${L.steps.map((p, i) => (i === L.i ? `<b>${p}</b>` : p)).join(" → ")} %, danach zurück auf ${num(L.prev, 0)} %.</div>
+        ${this._curveTable(L.res)}
+        <div class="acts"><button class="btn" data-a="learn" data-v="${v.id}" data-run="0">Lernlauf stoppen</button></div>`;
+    } else if (s.pct && s.pct.id === v.id) {
+      body = `
+        <div class="editor">
+          <button class="sq" data-a="pct-step" data-v="-5" aria-label="5 Prozent weniger">−</button>
+          <div class="ev"><div class="big">${s.pct.val} %</div><div class="sub">0 % = zu · 100 % = dauernd offen</div></div>
+          <button class="sq" data-a="pct-step" data-v="5" aria-label="5 Prozent mehr">+</button>
+        </div>
+        <div class="acts half"><button class="btn" data-a="pct-step" data-v="-1">−1 %</button><button class="btn" data-a="pct-step" data-v="1">+1 %</button></div>
+        <div class="acts"><button class="btn pri" data-a="pct-save">Setzen</button><button class="btn" data-a="pct-cancel">Abbrechen</button></div>`;
+    } else {
+      const c = v.curve;
+      const when = c ? new Date(c.t).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
+      body = `
+        <div class="acts">
+          <button class="btn" data-a="pct-edit" data-v="${v.id}">Stellwert ändern</button>
+          <button class="btn pri" data-a="learn" data-v="${v.id}" data-run="1">Lernlauf starten</button>
+        </div>
+        ${c && c.steps.length ? `<div class="lbl" style="margin-top:12px">Lernlauf vom ${when}${c.done ? "" : " (abgebrochen)"}</div>${this._curveTable(c.steps)}` : ""}`;
+    }
+    return `
+      <div class="card valve">
+        <div class="line"><span class="t">V${v.id} <span class="sub">${esc(v.schild)}</span></span><span class="val">${v.pct === null ? "–" : num(v.pct, 0) + " %"}</span></div>
+        <div class="line sub"><span>Stellantrieb</span><span>${v.pct === null ? "Regler liefert keinen Wert" : ""}</span></div>
+        <div class="line sub"><span>Rücklauf ${num(v.rl)} °C · Spreizung ${num(v.spread)} K</span></div>
+        ${body}
+      </div>`;
+  }
+
   _valveRow(v) {
     const s = this._s;
+    if (v.knx) return this._knxRow(v);
     let right;
     if (v.excluded) right = `<span class="muted">bewusst zu</span>`;
     else right = `<span class="val">${v.target_closed ? "zu · " : ""}${esc(v.target_txt)}</span>`;
@@ -380,7 +451,7 @@ class FbhBalancePanel extends HTMLElement {
           <div class="soll">${num(r.soll)} °C</div>
           <button class="sq" data-a="soll" data-room="${r.slug}" data-v="0.5" aria-label="0,5 Grad mehr">+</button>
         </div>`;
-    const canEval = r.soll !== null && !pending && r.status !== "nocalc" && r.ist !== null && !r.airing && !r.paused;
+    const canEval = r.soll !== null && !pending && r.status !== "nocalc" && r.status !== "knx" && r.ist !== null && !r.airing && !r.paused;
     const since = r.paused ? new Date(r.paused.t).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
     const pause = r.paused
       ? `<div class="card"><div class="fine">Pausiert seit ${since}${r.paused.why ? " · " + esc(r.paused.why) : ""}</div>
@@ -398,12 +469,13 @@ class FbhBalancePanel extends HTMLElement {
       </div>
       <div class="card"><div class="fine">Wunschtemperatur</div>${soll}</div>
       ${r.note ? `<div class="card dark"><div class="fine">Grund</div><div>${esc(r.note)}</div></div>` : ""}
-      <div class="cap">Ventile${vs.length > 1 ? ` · ${vs.length} Kreise, pro Schritt wird eines verstellt` : ""}</div>
+      <div class="cap">Ventile${r.status === "knx" ? "" : vs.length > 1 ? ` · ${vs.length} Kreise, pro Schritt wird eines verstellt` : ""}</div>
       ${vs.map((v) => this._valveRow(v)).join("")}
       ${pending > 1 ? `<button class="btn pri wide" data-a="apply" data-v="${r.slug}">Alle wie angezeigt eingestellt</button>` : ""}
       ${canEval ? `<button class="btn ${pending ? "" : "pri"} wide" data-a="evaluate" data-v="${r.slug}">Jetzt bewerten</button>` : ""}
       ${pause}
       <label class="chk"><input type="checkbox" data-a="foreign" data-v="${r.slug}" ${r.foreign ? "checked" : ""}> Raum wird fremdbeheizt (Durchleitungen, Geräte). Zu warm bei geschlossenen Ventilen ist dann kein Fehler.</label>
+      ${r.status === "knx" ? `<div class="foot">Ventile mit Stellantrieb bekommen einen Stellwert in Prozent. Der Aktor taktet: bei 50 % ist der Antrieb die halbe Zeit bestromt. Der Lernlauf fährt die Stufen ab und misst je Stufe den Rücklauf. Abtauung und Warmwasser zählen nicht zur Stufenzeit. Geregelt wird noch nicht: nach dem Lernlauf steht wieder der Wert von vorher.</div>` : ""}
       <div class="foot">Stellung immer ab offen (Stift berührt). Bis 0 U + 292,5° sind die Ventile praktisch offen, geregelt wird ab 0 U + 315° in Schritten von 22,5°, eintragen lassen sich auch halbe Rasten. Ob ein Ventil offen, gedrosselt oder zu ist, misst die App am Rücklauf, sobald er nach dem Drehen ruhig ist. Lüften und Abtauung werden erkannt und nicht bewertet. Alles wird protokolliert.</div>`;
   }
 
@@ -412,18 +484,24 @@ class FbhBalancePanel extends HTMLElement {
     const roomName = (slug) => d.rooms.find((r) => r.slug === slug).name;
     return `
       <h2>Ventilstellungen</h2>
-      <div class="sub">0 U + 0° = offen (Stift berührt). Anschlag = ${fmtU(d.settings.travel_deg)}. Zu sind die Ventile je nach Ventil zwischen 0 U + 315° und 1 U + 0°. Antippen zum Ändern.</div>
+      <div class="sub">0 U + 0° = offen (Stift berührt). Anschlag = ${fmtU(d.settings.travel_deg)}. Zu sind die Ventile je nach Ventil zwischen 0 U + 315° und 1 U + 0°. Ventile mit Stellantrieb zeigen den Stellwert in Prozent. Antippen zum Ändern.</div>
       <div class="group">
       ${d.valves.map((v) => `
         <div class="vrow">
           <button class="row" data-a="edit" data-v="${v.id}">
             <div class="grow"><div class="t">V${v.id} <span class="sub">${esc(v.schild)}</span></div>
-            <div class="sub">${esc(roomName(v.room))}${v.excluded ? " · bewusst zu" : ""}${v.dir ? " · zuletzt " + v.dir + "gedreht" : ""}${this._stateChip(v)}</div></div>
-            <div class="right"><div class="t">${esc(v.pos_txt)}</div><div class="fine">RL ${num(v.rl)} °C</div></div>
+            <div class="sub">${esc(roomName(v.room))}${v.knx ? " · Stellantrieb" + (v.learn ? " · Lernlauf" : "") : `${v.excluded ? " · bewusst zu" : ""}${v.dir ? " · zuletzt " + v.dir + "gedreht" : ""}${this._stateChip(v)}`}</div></div>
+            <div class="right"><div class="t">${v.knx ? (v.pct === null ? "– %" : num(v.pct, 0) + " %") : esc(v.pos_txt)}</div><div class="fine">RL ${num(v.rl)} °C</div></div>
             ${CHEV}
           </button>
-          ${this._s.edit === v.id ? `${this._editor()}
-            <label class="chk"><input type="checkbox" data-a="exclude" data-v="${v.id}" ${v.excluded ? "checked" : ""}> bewusst zu (keine Empfehlung)</label>` : ""}
+          ${this._s.edit === v.id ? `${v.knx ? `<div class="sub knxnote">Handstellung am Ventil: ${esc(v.pos_txt)}. Sie wird nur notiert, gestellt wird über den Antrieb.</div>` : ""}${this._editor()}
+            ${v.knx ? "" : `<label class="chk"><input type="checkbox" data-a="exclude" data-v="${v.id}" ${v.excluded ? "checked" : ""}> bewusst zu (keine Empfehlung)</label>`}
+            <div class="knxbox">
+              <div class="lbl">Stellantrieb (KNX)</div>
+              <input type="text" data-a="knx" value="${esc(this._s.knx ?? v.knx ?? "")}" placeholder="number.v${v.id}_stellgrosse" autocapitalize="off" autocomplete="off" spellcheck="false" aria-label="Regler für den Stellantrieb von V${v.id}">
+              <button class="btn wide" data-a="knx-save" data-v="${v.id}">${v.knx ? "Regler speichern" : "Als Ventil mit Stellantrieb führen"}</button>
+              <div class="sub">Der Regler aus Home Assistant, der den Stellwert in Prozent setzt. Leer speichern = wieder Handventil.</div>
+            </div>` : ""}
         </div>`).join("")}
       </div>`;
   }
@@ -432,7 +510,7 @@ class FbhBalancePanel extends HTMLElement {
     const s = this._s;
     const d = s.data;
     const ranges = [[7, "7 Tage"], [30, "30 Tage"], [90, "90 Tage"], [0, "Alles"]];
-    const color = (t) => (t === "Auffällig" || t === "Grenze" || t === "Schließpunkt" || t === "Lüften" || t === "Heizkurve" ? "var(--amb)" : t === "Empfehlung" ? "var(--acc)" : "var(--ink)");
+    const color = (t) => (t === "Auffällig" || t === "Grenze" || t === "Schließpunkt" || t === "Lüften" || t === "Heizkurve" ? "var(--amb)" : t === "Empfehlung" || t === "Lernlauf" ? "var(--acc)" : "var(--ink)");
     const time = (iso) => new Date(iso).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
     return `
       <h2>Protokoll</h2>
@@ -456,7 +534,7 @@ class FbhBalancePanel extends HTMLElement {
   _settingRow(key, label, value) {
     const s = this._s;
     if (s.editSet === key) {
-      const shown = key === "travel_deg" ? `${fmtU(s.editVal)} = ${num(s.editVal, 1)}°` : key === "tolerance" ? `${num(s.editVal)} K` : `${num(s.editVal, 0)} h`;
+      const shown = key === "travel_deg" ? `${fmtU(s.editVal)} = ${num(s.editVal, 1)}°` : key === "tolerance" ? `${num(s.editVal)} K` : key.startsWith("learn_") ? `${num(s.editVal, 0)} min` : `${num(s.editVal, 0)} h`;
       return `<div class="card"><div class="lbl">${label}</div>
         <div class="editor"><button class="sq" data-a="set-step" data-v="-1">−</button>
         <div class="ev"><div class="big">${shown}</div></div>
@@ -484,6 +562,16 @@ class FbhBalancePanel extends HTMLElement {
         <button class="btn wide" data-a="pv-save">Speichern</button>
         <div class="sub">Wird nur mitgeschrieben, nicht geregelt. Leer lassen, wenn nicht gewünscht.</div>
       </div>
+      <div class="cap">Lernlauf (Ventile mit Stellantrieb)</div>
+      <div class="card">
+        <div class="lbl">Stufen in Prozent</div>
+        <input type="text" data-a="steps" value="${esc(s.steps ?? d.settings.learn_steps.join(", "))}" placeholder="100, 70, 50, 30" inputmode="numeric" autocomplete="off" aria-label="Stufen des Lernlaufs in Prozent">
+        <button class="btn wide" data-a="steps-save">Speichern</button>
+        <div class="sub">In dieser Reihenfolge. Gilt für den nächsten Lernlauf.</div>
+      </div>
+      ${this._settingRow("learn_min", "Je Stufe mindestens (Heizbetrieb)", `${num(d.settings.learn_min, 0)} min`)}
+      ${this._settingRow("learn_max", "Je Stufe höchstens", `${num(d.settings.learn_max, 0)} min`)}
+      <div class="cap">Handventile</div>
       <div class="card">
         <div class="lbl">Schließpunkt je Ventil</div>
         <div class="sub">Ab dieser Stellung ist das Ventil zu. „gemessen“ = am Rücklauf erkannt, sonst Annahme.</div>
@@ -534,15 +622,14 @@ class FbhBalancePanel extends HTMLElement {
         <nav class="bottom">${nav.map(([k, l]) => `<button class="${v === k || (v === "room" && k === "home") ? "on" : ""}" data-a="view" data-v="${k}">${icon(k)}${l}</button>`).join("")}</nav>`;
     }
     const scrollY = root.querySelector(".scroll")?.scrollTop || 0;
-    const focusNote = root.activeElement && root.activeElement.dataset && root.activeElement.dataset.a === "note";
-    const focusPv = root.activeElement && root.activeElement.dataset && root.activeElement.dataset.a === "pv";
+    const act = root.activeElement && root.activeElement.dataset ? root.activeElement.dataset.a : "";
+    const focus = ["note", "pv", "knx", "steps"].includes(act) ? act : "";
     root.innerHTML = `<style>${CSS}</style><div class="wrap">${header}<div class="scroll">${body}</div></div>`;
     const sc = root.querySelector(".scroll");
     if (sc) sc.scrollTop = scrollY;
     const mb = root.querySelector("ha-menu-button");
     if (mb) { mb.hass = this._hass; mb.narrow = this._narrow; }
-    if (focusNote) { const t = root.querySelector("textarea"); if (t) { t.focus(); t.selectionStart = t.selectionEnd = t.value.length; } }
-    if (focusPv) { const t = root.querySelector('input[data-a="pv"]'); if (t) { t.focus(); t.selectionStart = t.selectionEnd = t.value.length; } }
+    if (focus) { const t = root.querySelector(`[data-a="${focus}"]`); if (t) { t.focus(); t.selectionStart = t.selectionEnd = t.value.length; } }
   }
 }
 
@@ -624,7 +711,11 @@ textarea,input[type=text]{width:100%;box-sizing:border-box;border-radius:11px;bo
 .dialtxt{flex:1;min-width:110px}
 .vrow{border-top:1px solid var(--hair)}
 .vrow .row{border-top:0}
-.vrow .editor,.vrow .acts,.vrow .dial,.vrow .chk{margin-left:16px;margin-right:16px}
+.vrow .editor,.vrow .acts,.vrow .dial,.vrow .chk,.vrow .knxbox,.vrow .knxnote{margin-left:16px;margin-right:16px}
+.knxbox{border-top:1px solid var(--hair);padding:12px 0 8px;margin-top:8px}
+.sub b{color:var(--acc);font-weight:600}
+.nw{white-space:nowrap}
+.rt{text-align:right}
 .vrow .acts{margin-bottom:8px}
 nav.bottom{position:fixed;left:0;right:0;bottom:0;display:flex;background:var(--bar);-webkit-backdrop-filter:saturate(180%) blur(20px);backdrop-filter:saturate(180%) blur(20px);
   border-top:1px solid var(--hair);padding:6px 8px env(safe-area-inset-bottom)}

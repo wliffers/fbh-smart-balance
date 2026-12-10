@@ -680,7 +680,7 @@ async def test_old_protocol_file_gets_the_new_header(hass: HomeAssistant, cfgdir
     await hass.async_block_till_done()
     lines = (folder / "protokoll.csv").read_text(encoding="utf-8").splitlines()
     head = lines[0].split(";")
-    assert head[: len(old_head)] == old_head and head[-1] == "V16_richtung" and "wp_waermeleistung" in head
+    assert head[: len(old_head)] == old_head and head[-1] == "V16_lernstufe" and "V16_richtung" in head and "wp_waermeleistung" in head
     assert lines[1] == ";".join(old_row)                               # alte Zeile unverändert
     assert all(len(ln.split(";")) == len(head) for ln in lines[2:])
     body = (await mgr.async_export(None)).decode("utf-8")
@@ -715,3 +715,172 @@ async def test_update_from_031_drops_the_wrong_closing_point(hass: HomeAssistant
     assert f"Version {VERSION}" in logs(mgr, "System")[0]["text"]
     await run(mgr, hass, dt_util.utcnow(), 15)                                   # alte Phase ohne Stundenwerte rechnet weiter
     assert mgr.data["phases"]["kueche"]["n"] == 43
+
+
+# ---------------------------------------------------------------- 0.4.0: Ventile mit KNX-Stellantrieb
+
+REG7 = "number.v7_thea_stellgrosse"
+REG13 = "number.v13_kuche_stellgrosse"
+
+
+def knx_backend(hass, values):
+    """Stand-in for the KNX number entities: set_value ends up as the state, like the actuator's status."""
+    calls = []
+
+    async def set_value(call):
+        calls.append((call.data["entity_id"], call.data["value"]))
+        hass.states.async_set(call.data["entity_id"], str(call.data["value"]))
+
+    hass.services.async_register("number", "set_value", set_value)
+    for entity, value in values.items():
+        hass.states.async_set(entity, str(value))
+    return calls
+
+
+async def test_knx_valve_is_set_in_percent(hass: HomeAssistant, cfgdir, hass_ws_client):
+    _, mgr = await setup(hass)
+    calls = knx_backend(hass, {REG7: 50.2})
+    mgr.set_soll("thea", 20.0)
+    ws = await hass_ws_client(hass)
+    await ws.send_json({"id": 1, "type": f"{DOMAIN}/set_knx", "valve": 7, "entity": "sensor.falsch"})
+    assert not (await ws.receive_json())["success"]
+    await ws.send_json({"id": 2, "type": f"{DOMAIN}/set_knx", "valve": 7, "entity": REG7})
+    snap = (await ws.receive_json())["result"]
+    v7 = next(v for v in snap["valves"] if v["id"] == 7)
+    assert v7["knx"] == REG7 and v7["pct"] == 50.2 and v7["target"] is None and v7["move"] is None
+    assert next(r for r in snap["rooms"] if r["slug"] == "thea")["status"] == "knx"
+    assert next(r for r in snap["rooms"] if r["slug"] == "kueche")["status"] != "knx"
+    await ws.send_json({"id": 3, "type": f"{DOMAIN}/set_knx", "valve": 13, "entity": REG7})   # schon vergeben
+    assert not (await ws.receive_json())["success"]
+    await ws.send_json({"id": 4, "type": f"{DOMAIN}/set_pct", "valve": 7, "pct": 30})
+    assert (await ws.receive_json())["success"]
+    await hass.async_block_till_done()
+    assert calls == [(REG7, 30.0)] and mgr.pct(7) == 30
+    assert "50 → 30 %" in logs(mgr, "Stellwert")[-1]["text"]
+    await ws.send_json({"id": 5, "type": f"{DOMAIN}/set_pct", "valve": 6, "pct": 30})          # Handventil
+    assert not (await ws.receive_json())["success"]
+    await run(mgr, hass, dt_util.utcnow(), 10)
+    assert mgr.data["room_status"]["thea"] == "knx" and "thea" not in mgr.data["phases"]
+    head, data = rows(cfgdir)
+    mess = [r for r in data if r["typ"] == "Messung"][-1]
+    assert mess["V7_modus"] == "knx" and mess["V7_stellwert"] == "30" and mess["V6_modus"] == "hand"
+    assert mess["V6_stellwert"] == "" and mess["V7_lernstufe"] == ""
+    assert all(len(r) == len(head) for r in data)
+    mgr.set_knx(7, "")                                                                         # wieder von Hand
+    assert not mgr.is_knx(7) and mgr.target(7) == mgr.pos(7)
+    assert mgr.snapshot()["rooms"][6]["status"] != "knx"
+
+
+async def test_learning_run_steps_when_the_return_is_steady(hass: HomeAssistant, cfgdir, freezer):
+    _, mgr = await setup(hass)
+    calls = knx_backend(hass, {REG7: 50.0})
+    mgr.set_knx(7, REG7)
+    rl_at = {100: 27.0, 70: 26.0, 50: 24.5, 30: 22.0}
+    t = await run(mgr, hass, dt_util.utcnow(), 30, freezer=freezer)
+    mgr.start_learning(7)
+    await hass.async_block_till_done()
+    assert calls[-1] == (REG7, 100.0) and mgr.snapshot()["valves"][6]["learn"]["pct"] == 100
+    with pytest.raises(ValueError):
+        mgr.set_pct(7, 40)                                   # während des Lernlaufs nicht von Hand
+    seen = []
+    for _ in range(60):
+        st = mgr.data["learn"].get("7")
+        if st is None:
+            break
+        pct = st["steps"][st["i"]]
+        if not seen or seen[-1] != pct:
+            seen.append(pct)
+        hass.states.async_set(VALVES[7]["rl"], str(rl_at[pct]))
+        t = await run(mgr, hass, t, 5, freezer=freezer)
+    assert seen == [100, 70, 50, 30] and "7" not in mgr.data["learn"]
+    curve = mgr.data["curve"]["7"]
+    assert curve["done"] and [(r["pct"], r["rl"]) for r in curve["steps"]] == [(100, 27.0), (70, 26.0), (50, 24.5), (30, 22.0)]
+    assert all(r["steady"] and 40 <= r["min"] <= 50 for r in curve["steps"])        # 40 min Minimum, dann ruhig
+    assert curve["steps"][0]["sp"] == 8.0
+    assert calls[-1] == (REG7, 50.0) and mgr.pct(7) == 50                           # zurück auf den Wert davor
+    text = logs(mgr, "Lernlauf")[-1]["text"]
+    assert "100 % → 27,0 °C" in text and "30 % → 22,0 °C" in text and "Zurück auf 50 %" in text
+    assert not logs(mgr, "Stellwert")                                               # eigene Stufen sind kein Fremdeingriff
+    assert not logs(mgr, "Auffällig") and not logs(mgr, "Schließpunkt")
+    _, data = rows(cfgdir)
+    assert {r["V7_lernstufe"] for r in data if r["typ"] == "Messung"} >= {"100", "70", "50", "30", ""}
+
+
+async def test_learning_waits_for_a_moving_return_and_ignores_hot_water(hass: HomeAssistant, cfgdir, freezer):
+    _, mgr = await setup(hass)
+    knx_backend(hass, {REG13: 100.0})
+    mgr.set_knx(13, REG13)
+    mgr.set_settings({"learn_steps": "100, 50", "learn_max": 60})
+    assert mgr.settings["learn_steps"] == [100, 50]
+    t = await run(mgr, hass, dt_util.utcnow(), 30, freezer=freezer)
+    mgr.start_learning(13)
+    rl = 25.0
+    for _ in range(9):                                       # 45 min: Rücklauf fällt weiter, also nicht ruhig
+        rl -= 0.3
+        hass.states.async_set(VALVES[13]["rl"], str(rl))
+        t = await run(mgr, hass, t, 5, freezer=freezer)
+    assert mgr.data["learn"]["13"]["i"] == 0
+    hass.states.async_set(DEFAULT_HEATING, "heatpump_operationmode_hotwater")
+    calm = mgr.data["learn"]["13"]["calm"]
+    t = await run(mgr, hass, t, 30, freezer=freezer)         # Warmwasser zählt nicht zur Stufenzeit
+    assert mgr.data["learn"]["13"]["calm"] == calm and mgr.data["learn"]["13"]["i"] == 0
+    hass.states.async_set(DEFAULT_HEATING, HEAT)
+    for _ in range(8):
+        rl -= 0.3
+        hass.states.async_set(VALVES[13]["rl"], str(rl))
+        t = await run(mgr, hass, t, 5, freezer=freezer)
+    st = mgr.data["learn"]["13"]
+    assert st["i"] == 1 and st["res"][0]["steady"] is False  # nach 60 min Heizbetrieb trotzdem weiter
+    assert "Noch nicht ruhig" in logs(mgr, "Lernlauf")[-1]["text"]
+    mgr.stop_learning(13)
+    await hass.async_block_till_done()
+    assert mgr.pct(13) == 100 and mgr.data["curve"]["13"]["done"] is False and len(mgr.data["curve"]["13"]["steps"]) == 1
+    assert "gestoppt bei 50 %" in logs(mgr, "Lernlauf")[-1]["text"]
+
+
+async def test_learning_restores_the_step_and_logs_outside_changes(hass: HomeAssistant, cfgdir, freezer):
+    _, mgr = await setup(hass)
+    calls = knx_backend(hass, {REG7: 40.0})
+    mgr.set_knx(7, REG7)
+    t = await run(mgr, hass, dt_util.utcnow(), 10, freezer=freezer)
+    hass.states.async_set(REG7, "60.0")                      # Schieberegler in Home Assistant
+    t = await run(mgr, hass, t, 5, freezer=freezer)
+    assert "40 → 60 % (außerhalb der App gestellt)" in logs(mgr, "Stellwert")[-1]["text"]
+    mgr.start_learning(7)
+    t = await run(mgr, hass, t, 10, freezer=freezer)
+    hass.states.async_set(REG7, "20.0")                      # jemand verstellt während des Lernlaufs
+    n = len(calls)
+    t = await run(mgr, hass, t, 5, freezer=freezer)
+    assert calls[n:] == [(REG7, 100.0)] and mgr.pct(7) == 100
+    hass.states.async_set(REG7, "unavailable")
+    with pytest.raises(ValueError):
+        mgr.start_learning(13)                               # kein Stellantrieb
+    mgr.stop_learning(7)
+    await hass.async_block_till_done()
+    assert calls[-1] == (REG7, 60.0)
+
+
+async def test_update_from_032_keeps_everything(hass: HomeAssistant, cfgdir, hass_storage):
+    pos = {v: 270.0 for v in VALVES} | {7: 315.0, 13: 180.0, 15: 540.0}
+    hass_storage[f"{DOMAIN}_v2"] = {
+        "version": 1, "minor_version": 1, "key": f"{DOMAIN}_v2",
+        "data": {
+            "version": "0.3.2", "target_init": True,
+            "settings": {"travel_deg": 630.0, "q_open": 2.3, "tolerance": 0.3, "phase_hours": 24.0,
+                         "phase_heating_hours": 12.0, "excluded": [], "foreign": ["diele_og"], "keep_flow": True,
+                         "pv_entity": ""},
+            "valves": {str(v): p for v, p in pos.items()}, "target": {str(v): p for v, p in pos.items()},
+            "close_at": {str(v): None for v in VALVES} | {"6": 315.0}, "offs": {str(v): 0.1 for v in VALVES},
+            "amb": 19.4, "changed": {}, "chk": {}, "fstate": {}, "soll": {r["slug"]: 21.0 for r in ROOMS},
+            "phases": {}, "checks": [], "log": [], "room_status": {}, "room_note": {}, "air": {}, "paused": {},
+            "dir": {"7": "zu"}, "curve_hint": 0,
+        },
+    }
+    _, mgr = await setup(hass)
+    assert {v: mgr.pos(v) for v in VALVES} == pos and {v: mgr.target(v) for v in VALVES} == pos
+    assert mgr.settings["knx"] == {} and mgr.settings["learn_steps"] == [100, 70, 50, 30]
+    assert mgr.settings["learn_min"] == 40 and mgr.settings["learn_max"] == 120
+    assert mgr.data["dir"] == {"7": "zu"} and mgr.close_at(6) == 315
+    assert f"Version {VERSION}" in logs(mgr, "System")[0]["text"]
+    snap = mgr.snapshot()
+    assert all(v["knx"] is None and v["learn"] is None for v in snap["valves"])
