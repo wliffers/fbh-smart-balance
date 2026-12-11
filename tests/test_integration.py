@@ -33,10 +33,10 @@ def cfgdir(monkeypatch, tmp_path, hass):
     return tmp_path
 
 
-async def setup(hass):
+async def setup(hass, preset=False):
     set_base(hass)
     entry = MockConfigEntry(domain=DOMAIN, data={"vl_entity": DEFAULT_VL, "outdoor_entity": DEFAULT_OUTDOOR,
-                                                 "heating_entity": DEFAULT_HEATING})
+                                                 "heating_entity": DEFAULT_HEATING, "preset": preset})
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
@@ -347,9 +347,9 @@ async def test_airing_is_not_evaluated(hass: HomeAssistant, cfgdir, freezer):
     t = await run(mgr, hass, t, 10, freezer=freezer)
     assert len(logs(mgr, "Lüften")) == 2 and "vorbei" in logs(mgr, "Lüften")[1]["text"]
     assert mgr.data["phases"]["thea"]["n"] > n
-    # bleibt kalt (Kippfenster): nach 2 h wird wieder gemessen
+    # bleibt kalt (Kippfenster): nach 6 h wird wieder gemessen
     set_ist(hass, "thea", 20.0)
-    t = await run(mgr, hass, t, 125, freezer=freezer)
+    t = await run(mgr, hass, t, 365, freezer=freezer)
     assert len(logs(mgr, "Lüften")) == 4 and "trotzdem wieder gemessen" in logs(mgr, "Lüften")[3]["text"]
     assert not mgr.airing("thea")
 
@@ -620,11 +620,11 @@ async def test_heating_curve_hint(hass: HomeAssistant, cfgdir, freezer):
         mgr.set_soll(slug, 21.0)
     t = await run(mgr, hass, t, 20, freezer=freezer)
     assert mgr.snapshot()["curve_hint"] == [] and not logs(mgr, "Heizkurve")
-    set_ist(hass, "kueche", 20.3)                        # fällt schnell: gilt erst 2 h lang als Lüften
-    t = await run(mgr, hass, t, 190, freezer=freezer)
+    set_ist(hass, "kueche", 20.3)                        # fällt schnell: gilt erst 6 h lang als Lüften
+    t = await run(mgr, hass, t, 400, freezer=freezer)
     assert not logs(mgr, "Heizkurve")                    # ein Raum allein ist kein Hinweis
     set_ist(hass, "badezimmer", 20.5)
-    t = await run(mgr, hass, t, 190, freezer=freezer)
+    t = await run(mgr, hass, t, 400, freezer=freezer)
     hint = mgr.snapshot()["curve_hint"]
     assert {h["slug"] for h in hint} == {"kueche", "badezimmer"} and hint[0]["diff"] < 0
     assert "Küche -0,7 K" in logs(mgr, "Heizkurve")[0]["text"]
@@ -680,7 +680,7 @@ async def test_old_protocol_file_gets_the_new_header(hass: HomeAssistant, cfgdir
     await hass.async_block_till_done()
     lines = (folder / "protokoll.csv").read_text(encoding="utf-8").splitlines()
     head = lines[0].split(";")
-    assert head[: len(old_head)] == old_head and head[-1] == "V16_grundstellung" and "V16_mindest" in head and "V16_richtung" in head and "V16_lernstufe" in head and "wp_waermeleistung" in head
+    assert head[: len(old_head)] == old_head and head[-1] == "V16_lernpunkte" and "V16_mindest" in head and "V16_richtung" in head and "V16_lernstufe" in head and "wp_waermeleistung" in head
     assert lines[1] == ";".join(old_row)                               # alte Zeile unverändert
     assert all(len(ln.split(";")) == len(head) for ln in lines[2:])
     body = (await mgr.async_export(None)).decode("utf-8")
@@ -1223,10 +1223,144 @@ async def test_update_from_041_keeps_the_automatic(hass: HomeAssistant, cfgdir, 
     assert mgr.settings["safety"]["min_total"] == 50 and mgr.settings["leitraum"] == ""
     assert mgr.settings["learn_steps"] == [40, 35, 30, 25, 20, 15]
     text = logs(mgr, "System")[0]["text"]
-    assert f"Version {VERSION}" in text and "V13 30 %" in text
+    assert f"Version {VERSION}" in text
     assert mgr.auto_on("thea") and mgr.min_pct(13) == 30 and mgr.min_pct(7) == 21
     cand = mgr.data["vcurve"]["7"]["cand"]                    # Vorschlag aus dem Lernlauf der Nacht, 40 % als Vergleich
     assert cand and cand["src"] == "Lernlauf" and "40 %" in cand["note"] and mgr.vcurve(7).src == "Annahme"
     await run(mgr, hass, dt_util.utcnow(), 20)
     st = mgr.data["auto"]["thea"]
     assert st["base"] is not None and st["acc"][1] >= 1       # Grundstellung aus dem jetzigen Stellwert
+
+
+# ----------------------------------------------------------------------------- 0.6.0: alles mit Stellantrieb
+
+from custom_components.fbh_smart_balance.const import KNX_DEFAULT, WINDOWS  # noqa: E402
+
+
+def storage_050(hass_storage, soll=22.0):
+    """Stand vor dem Update: V7 und V13 mit Stellantrieb und Automatik, der Rest von Hand eingestellt."""
+    hand = {str(v): 0.0 for v in VALVES} | {"1": 360.0, "6": 303.75, "8": 630.0, "12": 630.0}
+    hass_storage[f"{DOMAIN}_v2"] = {
+        "version": 1, "minor_version": 1, "key": f"{DOMAIN}_v2",
+        "data": {
+            "version": "0.5.0", "target_init": True,
+            "settings": {"travel_deg": 630.0, "q_open": 2.3, "tolerance": 0.3, "phase_hours": 24.0,
+                         "phase_heating_hours": 12.0, "excluded": [8, 12], "foreign": ["schlafzimmer"],
+                         "keep_flow": True, "pv_entity": "sensor.gesamt_pv_erzeugniss",
+                         "knx": {"7": REG7, "13": REG13}, "min_pct": {},
+                         "learn_steps": [40, 35, 30, 25, 20, 15], "learn_min": 60, "learn_max": 120},
+            "valves": hand, "target": dict(hand),
+            "soll": {r["slug"]: soll for r in ROOMS} | {"buero_fia": 19.0},
+            "auto": {"thea": {"on": True, "since": "2026-12-11T05:00:00+00:00", "base": 0.8, "u": 0.8,
+                              "base_t": "2026-12-11T05:00:00+00:00", "acc": [0.0, 0]},
+                     "kueche": {"on": True, "since": "2026-12-11T05:00:00+00:00", "base": 1.0, "u": 1.0,
+                                "base_t": "2026-12-11T05:00:00+00:00", "acc": [0.0, 0]}},
+            "knx_set": {"7": 41.0, "13": 50.0}, "knx_last": {"7": 41.0, "13": 50.0},
+            "curve": {"7": {"t": "2026-12-11T05:00:00+00:00", "done": True, "steps": [
+                {"pct": 40, "rl": 23.1, "sp": 7.9, "ist": 20.25}, {"pct": 35, "rl": 22.8, "sp": 8.4, "ist": 20.25},
+                {"pct": 30, "rl": 22.7, "sp": 8.7, "ist": 20.25}, {"pct": 25, "rl": 22.7, "sp": 8.8, "ist": 20.25}]},
+                      "13": {"t": "2026-12-11T05:00:00+00:00", "done": True, "steps": [{"pct": 100, "rl": 30.0}]}},
+            "learn": {}, "hist": [{"t": 1, "heat": 1.0}], "models": {},
+        },
+    }
+
+
+async def test_update_to_060_sets_everything_up(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    storage_050(hass_storage)
+    calls = knx_backend(hass, {e: 100.0 for e in KNX_DEFAULT.values()} | {REG7: 41.0, REG13: 50.0})
+    _, mgr = await setup(hass, preset=True)
+    mgr.settings["auto_learn"] = False
+    assert mgr.settings["knx"] == {str(v): e for v, e in KNX_DEFAULT.items()} and mgr.settings["excluded"] == []
+    assert all(mgr.auto_on(r["slug"]) for r in ROOMS)
+    assert mgr.data["auto"]["thea"]["base"] == 0.8                      # Erfahrung bleibt
+    assert mgr.data["hist"] and mgr.settings["foreign"] == ["schlafzimmer"] and mgr.vcurve(7).src == "Lernlauf"
+    assert sorted(mgr.data["boot"], key=int) == [str(v) for v in VALVES if v not in (7, 13)]
+    t = dt_util.utcnow()
+    freezer.move_to(t)
+    t = await run(mgr, hass, t, 10, freezer=freezer)
+    assert not mgr.data["boot"]
+    sent = {e: p for e, p in calls}
+    # Verteilung wie im Abgleich: ELW V4 (2,68 l/min) offen, V2 und V3 (0,66 / 0,64) deutlich weniger
+    assert mgr.pct(4) == 50 and mgr.pct(2) < 25 and mgr.pct(3) < 25
+    # von Hand zu (V1, V8, V12) startet am Mindestwert, von Hand gedrosselt (V6) bei der Hälfte
+    assert mgr.pct(1) == mgr.min_pct(1) and mgr.pct(8) == mgr.min_pct(8) and mgr.pct(12) == mgr.min_pct(12)
+    assert mgr.min_pct(6) <= mgr.pct(6) < 30
+    assert mgr.pct(7) == 41 and REG7 not in sent or sent[REG7] == 41    # laufende Automatik bleibt, wo sie war
+    assert not [e for e in logs(mgr, "Stellwert") if "außerhalb" in e["text"]]
+    snap = mgr.snapshot()
+    assert all(r["status"] == "auto" for r in snap["rooms"]) and all(v["knx"] for v in snap["valves"])
+    head, data = rows(cfgdir)
+    assert head[-1] == "V16_lernpunkte" and data[-1]["wohnzimmer_elw_fenster"] in ("0", "")
+    assert data[-1]["V4_anteil"] == "1,00" and data[-1]["V2_anteil"] == "0,29"
+
+
+async def test_window_contact_pauses_the_elw(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    storage_050(hass_storage)
+    knx_backend(hass, {e: 100.0 for e in KNX_DEFAULT.values()})
+    door, roof = WINDOWS["wohnzimmer_elw"]
+    hass.states.async_set(door, "off")
+    hass.states.async_set(roof, "off")
+    hass.states.async_set("binary_sensor.hmip_fenster_und_turkontakt_dachfenster_elw_tur_2", "on")   # Schlafbereich
+    _, mgr = await setup(hass, preset=True)
+    mgr.settings["auto_learn"] = False
+    for r in ROOMS:
+        set_ist(hass, r["slug"], 22.0)
+    t = dt_util.utcnow()
+    freezer.move_to(t)
+    t = await run(mgr, hass, t, 30, freezer=freezer)
+    assert not mgr.airing("wohnzimmer_elw") and not logs(mgr, "Lüften")       # Schlafbereich zählt nicht
+    hass.states.async_set(roof, "on")
+    set_ist(hass, "wohnzimmer_elw", 19.0)
+    t = await run(mgr, hass, t, 10, freezer=freezer)
+    assert mgr.airing("wohnzimmer_elw") and mgr.airing("bad_elw") and not mgr.airing("thea")
+    assert mgr.data["air"]["wohnzimmer_elw"]["win"] and mgr.data["air"]["bad_elw"]["win"]
+    assert any("Fenster offen bei 22,0 °C" in e["text"] for e in logs(mgr, "Lüften"))
+    before = mgr.pct(4)
+    t = await run(mgr, hass, t, 480, freezer=freezer)                          # 8 h offen: bleibt Lüften
+    assert mgr.airing("wohnzimmer_elw") and mgr.pct(4) == before
+    assert "Lüften" in mgr.data["auto"]["wohnzimmer_elw"]["why"]
+    snap = {r["slug"]: r for r in mgr.snapshot()["rooms"]}
+    assert snap["wohnzimmer_elw"]["window"] is True and snap["thea"]["window"] is None
+    assert rows(cfgdir)[1][-1]["wohnzimmer_elw_fenster"] == "1"
+    hass.states.async_set(roof, "off")
+    t = await run(mgr, hass, t, 60, freezer=freezer)
+    assert mgr.airing("wohnzimmer_elw")                                        # zu, aber noch kalt
+    set_ist(hass, "wohnzimmer_elw", 21.9)
+    t = await run(mgr, hass, t, 10, freezer=freezer)
+    assert not mgr.airing("wohnzimmer_elw") and "vorbei" in logs(mgr, "Lüften")[-1]["text"]
+
+
+async def test_learning_starts_by_itself(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    storage_050(hass_storage)
+    knx_backend(hass, {e: 100.0 for e in KNX_DEFAULT.values()} | {REG7: 41.0, REG13: 50.0})
+    _, mgr = await setup(hass, preset=True)
+    mgr.set_safety({"min_total": 0})
+    t = dt_util.utcnow()
+    freezer.move_to(t)
+    t = await run(mgr, hass, t, 30, freezer=freezer)
+    running = [int(k) for k in mgr.data["learn"]]
+    assert len(running) == 3 and 7 not in running and 13 not in running       # V7/V13 haben schon einen Lernlauf
+    units = [mgr.unit_of(VALVES[v]["room"]) for v in running]
+    assert len(set(units)) == 3                                               # je Raum oder Zone nur einer
+    assert "von selbst gestartet" in logs(mgr, "Lernlauf")[0]["text"]
+    assert "Lernlauf" in mgr.data["auto"][units[0]]["why"]
+    # im Betrieb gelernt wird ab der ersten ruhigen Stunde: V7 steht bei 41 %
+    t = await run(mgr, hass, t, 90, freezer=freezer)
+    assert mgr.passive_steps(7) and mgr.passive_steps(7)[0]["pct"] == 40
+    mgr.set_settings({"auto_learn": False})
+    assert mgr.settings["auto_learn"] is False
+
+
+async def test_new_room_starts_automatic_with_its_wunschtemperatur(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    storage_050(hass_storage)
+    hass_storage[f"{DOMAIN}_v2"]["data"]["soll"]["badezimmer"] = None
+    knx_backend(hass, {e: 100.0 for e in KNX_DEFAULT.values()})
+    _, mgr = await setup(hass, preset=True)
+    mgr.settings["auto_learn"] = False
+    assert not mgr.auto_on("badezimmer")
+    mgr.set_soll("badezimmer", 23.0)
+    assert mgr.auto_on("badezimmer")
+    t = dt_util.utcnow()
+    freezer.move_to(t)
+    await run(mgr, hass, t, 10, freezer=freezer)
+    assert mgr.pct(11) == 49                                                  # 2,22 / 2,3 l/min = 97 % Wirkung

@@ -227,3 +227,23 @@ def test_heating_verdict():
                             31, 5, 0.3)
     assert v.verdict == "hoch" and "zu warm" in v.text               # selbst der offene Leitraum zu warm
     assert ctl.heating_verdict([D("a", "A", 0, 1, 20, 20)], 31, 5, 0.3).verdict == ""
+
+
+def test_hydraulic_distribution_is_kept():
+    from custom_components.fbh_smart_balance.control import design_share, design_u, plan_pcts, spread_effects, Curve
+    q = {2: 0.66, 3: 0.64, 4: 2.68}
+    shares = {v: design_share(x, 2.3) for v, x in q.items()}
+    assert shares[4] == 1.0 and round(shares[2], 2) == 0.29 and design_share(None, 2.3) == 0.1
+    base = design_u(shares, q)
+    eff = spread_effects(base, shares, q)
+    assert all(abs(eff[v] - shares[v]) < 1e-6 for v in q)                 # Grundstellung = Abgleich
+    half = spread_effects(base / 2, shares, q)
+    assert abs(half[2] / half[4] - shares[2] / shares[4]) < 1e-6          # Verhältnis bleibt beim Drosseln
+    more = spread_effects((base + 1) / 2, shares, q)
+    assert more[4] == 1.0 and shares[2] < more[2] < 1.0                   # darüber ziehen die kleinen Kreise nach
+    assert spread_effects(1.0, shares, q) == {2: 1.0, 3: 1.0, 4: 1.0}
+    curves = {v: Curve() for v in q}
+    p = plan_pcts(base, curves, {v: 15.0 for v in q}, {}, shares, q)
+    assert p[4] == 50 and p[2] == 18 and p[3] == 18
+    assert plan_pcts(0.5, curves, {}, {}) == {2: 28.0, 3: 28.0, 4: 28.0}  # ohne Anteile wie bisher
+    assert round(design_u(shares, q, {2: 0.0, 3: 0.5, 4: 1.0}), 3) < round(base, 3)

@@ -72,6 +72,30 @@ Diele OG hat eine negative Heizlast (wird mitgeheizt) und zählt nicht für die 
 
 Export ab 0.5.0: `app_leitraum`, `app_heizkurve`, `app_vorlauf_senken`, `app_gesamtdurchfluss`, `eg_offen_ist`, `eg_offen_automatik`, `…_grundstellung`, `…_korrektur`, `V…_kennlinie`, `V…_wirkung`, `V…_grundstellung`.
 
+## Alles mit Stellantrieb (ab 0.6.0)
+
+Alle 16 Kreise haben einen KNX-Stellantrieb. Es gibt nichts mehr einzustellen:
+
+- **Regler fest hinterlegt:** `number.v1_diele_wz_stellgrosse` bis `number.v16_wohnzimmer_stellgrosse`.
+- **Automatik ab Start** für jeden Raum mit Wunschtemperatur. Laufende Automatiken, Raummodelle, Kennlinien und
+  Stundenwerte bleiben erhalten.
+- **Grundstellung aus dem hydraulischen Abgleich:** Jeder Kreis bekommt als Wirkung seinen Auslegungsdurchfluss
+  geteilt durch den Durchfluss eines offenen Ventils (2,3 l/min). Die Automatik stellt je Raum einen Faktor auf
+  diese Verteilung, das Verhältnis der Kreise bleibt erhalten. Erst wenn die großen Kreise ganz offen sind,
+  ziehen die kleinen nach.
+- **Start aus den Handstellungen:** von Hand gedrosselt = halber Anteil, von Hand zu = Mindest-Stellwert.
+- **Lernen ab der ersten Minute:** Im Heizbetrieb merkt sich die App je Stellwert Rücklauf, Spreizung und
+  Raumtemperatur und rechnet daraus alle 6 h die Kennlinie. Zusätzlich startet jedes Ventil ohne Kennlinie
+  von selbst einen Lernlauf (100, 60, 40, 25 %), höchstens 3 gleichzeitig und einer je Raum oder Zone.
+  Eine Kennlinie aus dem Lernlauf gilt sofort.
+- **Fensterkontakte ELW:** Balkontür und Dachfenster wirken auf Wohnzimmer ELW und Bad ELW. Offen = Lüften, die
+  Werte zählen nicht, die Automatik wartet. Vorbei ist es, wenn der Raum wieder bis auf 0,2 K warm ist,
+  spätestens 6 h nach dem Schließen. Der Kontakt im Schlafbereich zählt nicht.
+- **Trend:** kein Schritt gegen die aktuelle Abweichung.
+- **Oberfläche:** Räume mit Balken je Ventil (Füllung = Stellwert, Strich = Grundstellung, schraffiert =
+  Mindestwert), Verteiler mit allen 16 Kreisen, Protokoll mit Export.
+- **Export:** neue Spalten `<raum>_fenster`, `V<n>_anteil`, `V<n>_lernpunkte`.
+
 ## Installation (HACS)
 
 1. HACS → ⋮ → **Benutzerdefinierte Repositories** → URL dieses Repos, Typ **Integration** → Hinzufügen.

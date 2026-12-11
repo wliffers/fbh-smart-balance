@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "fbh_smart_balance"
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 CONF_VL = "vl_entity"
 CONF_OUTDOOR = "outdoor_entity"
@@ -33,7 +33,13 @@ AMB_DEFAULT = 20.0          # Rücklauf eines geschlossenen Kreises (Temperatur 
 AIR_DROP_K = 0.5            # so schnell fällt ein Raum nur beim Lüften ...
 AIR_WINDOW_MIN = 20         # ... innerhalb dieser Zeit
 AIR_RECOVER_K = 0.2         # bis auf diesen Abstand zum Wert vor dem Lüften zurück = vorbei
-AIR_MAX_HOURS = 2.0         # spätestens dann wird wieder gemessen
+AIR_MAX_HOURS = 6.0         # spätestens dann wird wieder gemessen (ab 0.6.0: 6 h statt 2 h)
+WINDOW_DEBOUNCE_MIN = 2      # Fensterkontakt: so lange offen = Lüften
+LEARN_PARALLEL = 3          # so viele Lernläufe laufen höchstens gleichzeitig (je Raum oder Zone nur einer)
+AUTO_LEARN_STEPS = [100, 60, 40, 25]   # Stufen der selbst gestarteten Lernläufe
+PASSIVE_SETTLE_MIN = 45     # Lernen im Betrieb: so lange muss ein Stellwert stehen, bevor seine Messwerte zählen
+PASSIVE_MIN_N = 6           # ... und so viele ruhige Messungen braucht eine Stufe
+PASSIVE_CHECK_H = 6         # ... so oft wird daraus eine Kennlinie gerechnet
 DEFROST_DROP_K = 3.0        # Vorlauf so weit unter dem Üblichen = Abtauung, Messwert zählt nicht
 EVAL_MEAN_MIN = 60          # "Jetzt bewerten" nimmt das Mittel dieser Zeit
 EVAL_HOURS = 6              # eine Messphase wird nach den letzten Stunden bewertet, nicht nach dem 24-h-Mittel
@@ -65,7 +71,7 @@ DEFAULT_SETTINGS: dict = {
     "tolerance": 0.3,           # K
     "phase_hours": 24.0,        # Mindestdauer einer Messphase
     "phase_heating_hours": 12.0,  # davon Stunden mit Heizbetrieb
-    "excluded": [8, 12],        # bewusst zu, bekommen keine Empfehlung
+    "excluded": [8, 12],        # nur für Handventile; mit Stellantrieben (ab 0.6.0) wird jeder Kreis geregelt
     "foreign": [],              # Räume mit Fremdwärme (Durchleitungen, Geräte)
     "keep_flow": True,          # Kreise nie ganz schließen: letzter Schritt bleibt eine halbe Raste vor zu
     "pv_entity": "",            # optional: PV-Leistung oder Einstrahlung für das Protokoll
@@ -74,6 +80,8 @@ DEFAULT_SETTINGS: dict = {
     "learn_steps": [100, 70, 50, 30],  # Lernlauf: Stellwerte in dieser Reihenfolge
     "learn_min": 60,            # Minuten Heizbetrieb je Stufe mindestens
     "learn_max": 120,           # ... und höchstens, wenn der Rücklauf nicht zur Ruhe kommt
+    "auto_learn": True,         # jedes Ventil ohne gelernte Kennlinie bekommt von selbst einen Lernlauf
+    "windows": {},              # Raum -> Fensterkontakte (binary_sensor.…), leer = Vorgabe aus WINDOWS
     "leitraum": "",             # Raum oder Zone, deren Grundstellung immer ganz offen bleibt ("" = keiner)
     "safety": {                 # gilt für Automatik, Lernlauf und Stellwerte aus der App
         "min_total": 50.0,      # geschätzter Gesamtdurchfluss nie unter so viel % der Auslegung (eigene Grenze)
@@ -112,6 +120,22 @@ VALVES: dict[int, dict] = {
     15: {"schild": "9 Diele", "room": "diele_og", "q": None, "rl": "sensor.esphome_fbh_rl_s15_diele_og"},
     16: {"schild": "1 Essen", "room": "wohnzimmer", "q": 0.43, "rl": "sensor.esphome_fbh_rl_s16_wohnzimmer"},
 }
+
+# Regler in Home Assistant je Stellantrieb (KNX number, Prozent). Fest hinterlegt, nichts einzustellen.
+KNX_NAMES: dict[int, str] = {
+    1: "v1_diele_wz", 2: "v2_wz_elw", 3: "v3_wz_elw", 4: "v4_wz_elw", 5: "v5_bad_elw", 6: "v6_buro_fia",
+    7: "v7_thea", 8: "v8_diele_wz", 9: "v9_schlafen", 10: "v10_schlafen", 11: "v11_bad", 12: "v12_wohnzimmer",
+    13: "v13_kuche", 14: "v14_wohnzimmer", 15: "v15_diele_og", 16: "v16_wohnzimmer",
+}
+KNX_DEFAULT: dict[int, str] = {v: f"number.{n}_stellgrosse" for v, n in KNX_NAMES.items()}
+
+# Fensterkontakte: offen = Lüften, die Werte des Raums zählen nicht. Beide ELW-Kontakte wirken auf beide ELW-Räume
+# (offener Grundriss). Der Kontakt im Schlafbereich der ELW zählt bewusst nicht.
+_ELW_WINDOWS = [
+    "binary_sensor.hmip_shutter_contact_tur",
+    "binary_sensor.hmip_fenster_und_turkontakt_dachfenster_elw_tur",
+]
+WINDOWS: dict[str, list[str]] = {"wohnzimmer_elw": list(_ELW_WINDOWS), "bad_elw": list(_ELW_WINDOWS)}
 
 ROOMS: list[dict] = [
     {"slug": "wohnzimmer", "name": "Wohnzimmer", "valves": [12, 14, 16],

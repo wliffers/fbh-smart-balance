@@ -471,18 +471,71 @@ def fallback(soll: float, t_now: float, trend: float | None, u_now: float, base:
     return round(min(hi, max(lo, u_now + step)), 2), e
 
 
-def plan_pcts(u: float, curves: dict[int, Curve], mins: dict[int, float], current: dict[int, float | None]) -> dict[int, float]:
+SHARE_UNKNOWN = 0.1         # Kreis ohne Wert im Abgleich (Diele OG: wird mitgeheizt)
+SHARE_FLOOR = 0.03          # kleinster Anteil, damit ein Kreis nie ganz aus der Verteilung fällt
+
+
+def design_share(q: float | None, q_open: float) -> float:
+    """Share of full flow a circuit needs by the hydraulic calculation: design flow / flow of an open valve."""
+    if q is None or q_open <= 0:
+        return SHARE_UNKNOWN
+    return max(SHARE_FLOOR, min(1.0, q / q_open))
+
+
+def spread_effects(u: float, shares: dict[int, float], weights: dict[int, float]) -> dict[int, float]:
+    """Effect per valve for a requested effect of the unit, keeping the hydraulic distribution.
+
+    Every valve gets k × its design share, capped at fully open. k is chosen so that the weighted mean is u.
+    Up to k = 1 the house stays balanced as calculated; beyond that the largest circuits are already open and the
+    smaller ones follow, until at u = 1 everything is open.
+    """
+    total = sum(weights[v] for v in shares)
+    if total <= 0:
+        return {v: min(max(u, 0.0), 1.0) for v in shares}
+    u = min(max(u, 0.0), 1.0)
+
+    def mean_at(k: float) -> float:
+        return sum(weights[v] * min(1.0, k * shares[v]) for v in shares) / total
+
+    lo, hi = 0.0, 1.0 / min(shares.values())
+    if u >= mean_at(hi) - 1e-9:
+        return {v: 1.0 for v in shares}
+    for _ in range(50):
+        mid = (lo + hi) / 2
+        if mean_at(mid) < u:
+            lo = mid
+        else:
+            hi = mid
+    return {v: min(1.0, hi * shares[v]) for v in shares}
+
+
+def design_u(shares: dict[int, float], weights: dict[int, float], factor: dict[int, float] | None = None) -> float:
+    """Effect of a unit at the hydraulic design point (optionally scaled per valve, e.g. from the hand setting)."""
+    total = sum(weights[v] for v in shares)
+    if total <= 0:
+        return 1.0
+    return sum(weights[v] * min(1.0, shares[v] * (factor or {}).get(v, 1.0)) for v in shares) / total
+
+
+def plan_pcts(u: float, curves: dict[int, Curve], mins: dict[int, float], current: dict[int, float | None],
+              shares: dict[int, float] | None = None, weights: dict[int, float] | None = None) -> dict[int, float]:
     """Percent per valve for a requested effect: each through its own curve, never below its minimum.
 
-    In the plateau (full effect) a valve that is already there stays where it is: no movement without effect.
+    With shares (hydraulic calculation) the effect is distributed in that ratio, without them every valve gets the
+    same effect. In the plateau (full effect) a valve that is already there stays where it is.
     """
+    if shares and weights and len(curves) > 0 and all(v in shares and v in weights for v in curves):
+        effects = spread_effects(u, {v: shares[v] for v in curves}, weights)
+    else:
+        effects = {v: u for v in curves}
     out = {}
     for v, c in curves.items():
+        e = effects[v]
         cur = current.get(v)
-        if u >= 0.999 and cur is not None and cur >= c.p1:
+        if e >= 0.999 and cur is not None and cur >= c.p1:
             out[v] = float(cur)
             continue
-        p = math.ceil(c.pct(u) - 1e-6) if u > U_FLOOR else math.ceil(c.p0)
+        p = math.ceil(c.pct(e) - 1e-6) if e > U_FLOOR else math.ceil(c.p0)
         out[v] = float(min(100.0, max(mins.get(v, 0.0), p)))
     return out
 
