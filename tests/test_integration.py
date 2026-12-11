@@ -680,7 +680,7 @@ async def test_old_protocol_file_gets_the_new_header(hass: HomeAssistant, cfgdir
     await hass.async_block_till_done()
     lines = (folder / "protokoll.csv").read_text(encoding="utf-8").splitlines()
     head = lines[0].split(";")
-    assert head[: len(old_head)] == old_head and head[-1] == "V16_lernstufe" and "V16_richtung" in head and "wp_waermeleistung" in head
+    assert head[: len(old_head)] == old_head and head[-1] == "V16_mindest" and "V16_richtung" in head and "V16_lernstufe" in head and "wp_waermeleistung" in head
     assert lines[1] == ";".join(old_row)                               # alte Zeile unverändert
     assert all(len(ln.split(";")) == len(head) for ln in lines[2:])
     body = (await mgr.async_export(None)).decode("utf-8")
@@ -709,7 +709,7 @@ async def test_update_from_031_drops_the_wrong_closing_point(hass: HomeAssistant
     assert mgr.data["close_at"]["7"] is None and mgr.close_at(7) == 360          # falscher Schließpunkt ist weg
     assert mgr.close_at(6) == 315 and mgr.close_at(9) == 337.5 and mgr.close_at(8) == 337.5
     assert mgr.data["soll"] == soll and mgr.settings["foreign"] == ["schlafzimmer", "diele_og"]
-    assert mgr.settings["keep_flow"] is True and mgr.settings["pv_entity"] == ""
+    assert mgr.settings["keep_flow"] is True and mgr.settings["pv_entity"] == "sensor.gesamt_pv_erzeugniss"
     assert mgr.data["phases"]["kueche"]["n"] == 40                               # laufende Messphase bleibt
     assert all(v["move"] == 0 for v in mgr.snapshot()["valves"])
     assert f"Version {VERSION}" in logs(mgr, "System")[0]["text"]
@@ -737,6 +737,15 @@ def knx_backend(hass, values):
     return calls
 
 
+async def attach(mgr, hass, v, entity, value):
+    """Put a valve on an actuator and bring it to a known percent (the start value is tested separately)."""
+    mgr.set_knx(v, entity)
+    await hass.async_block_till_done()
+    hass.states.async_set(entity, str(value))
+    mgr.data["knx_last"][str(v)] = float(value)
+    mgr.data["knx_set"][str(v)] = float(value)
+
+
 async def test_knx_valve_is_set_in_percent(hass: HomeAssistant, cfgdir, hass_ws_client):
     _, mgr = await setup(hass)
     calls = knx_backend(hass, {REG7: 50.2})
@@ -747,7 +756,12 @@ async def test_knx_valve_is_set_in_percent(hass: HomeAssistant, cfgdir, hass_ws_
     await ws.send_json({"id": 2, "type": f"{DOMAIN}/set_knx", "valve": 7, "entity": REG7})
     snap = (await ws.receive_json())["result"]
     v7 = next(v for v in snap["valves"] if v["id"] == 7)
-    assert v7["knx"] == REG7 and v7["pct"] == 50.2 and v7["target"] is None and v7["move"] is None
+    await hass.async_block_till_done()
+    assert calls == [(REG7, 50.0)]                                     # Startwert: von Hand ohne Messung = offen
+    assert "Startwert 50 %" in logs(mgr, "Einstellung")[-1]["text"]
+    v7 = next(v for v in mgr.snapshot()["valves"] if v["id"] == 7)
+    assert v7["knx"] == REG7 and v7["pct"] == 50.0 and v7["target"] is None and v7["move"] is None
+    assert v7["min_pct"] == 21 and not v7["min_own"]                  # 15 + 10 × 1,55 / 2,68
     assert next(r for r in snap["rooms"] if r["slug"] == "thea")["status"] == "knx"
     assert next(r for r in snap["rooms"] if r["slug"] == "kueche")["status"] != "knx"
     await ws.send_json({"id": 3, "type": f"{DOMAIN}/set_knx", "valve": 13, "entity": REG7})   # schon vergeben
@@ -755,7 +769,7 @@ async def test_knx_valve_is_set_in_percent(hass: HomeAssistant, cfgdir, hass_ws_
     await ws.send_json({"id": 4, "type": f"{DOMAIN}/set_pct", "valve": 7, "pct": 30})
     assert (await ws.receive_json())["success"]
     await hass.async_block_till_done()
-    assert calls == [(REG7, 30.0)] and mgr.pct(7) == 30
+    assert calls[-1] == (REG7, 30.0) and mgr.pct(7) == 30
     assert "50 → 30 %" in logs(mgr, "Stellwert")[-1]["text"]
     await ws.send_json({"id": 5, "type": f"{DOMAIN}/set_pct", "valve": 6, "pct": 30})          # Handventil
     assert not (await ws.receive_json())["success"]
@@ -774,7 +788,7 @@ async def test_knx_valve_is_set_in_percent(hass: HomeAssistant, cfgdir, hass_ws_
 async def test_learning_run_steps_when_the_return_is_steady(hass: HomeAssistant, cfgdir, freezer):
     _, mgr = await setup(hass)
     calls = knx_backend(hass, {REG7: 50.0})
-    mgr.set_knx(7, REG7)
+    await attach(mgr, hass, 7, REG7, 50.0)
     rl_at = {100: 27.0, 70: 26.0, 50: 24.5, 30: 22.0}
     t = await run(mgr, hass, dt_util.utcnow(), 30, freezer=freezer)
     mgr.start_learning(7)
@@ -795,7 +809,7 @@ async def test_learning_run_steps_when_the_return_is_steady(hass: HomeAssistant,
     assert seen == [100, 70, 50, 30] and "7" not in mgr.data["learn"]
     curve = mgr.data["curve"]["7"]
     assert curve["done"] and [(r["pct"], r["rl"]) for r in curve["steps"]] == [(100, 27.0), (70, 26.0), (50, 24.5), (30, 22.0)]
-    assert all(r["steady"] and 40 <= r["min"] <= 50 for r in curve["steps"])        # 40 min Minimum, dann ruhig
+    assert all(r["steady"] and 60 <= r["min"] <= 70 for r in curve["steps"])        # 60 min Minimum, dann ruhig
     assert curve["steps"][0]["sp"] == 8.0
     assert calls[-1] == (REG7, 50.0) and mgr.pct(7) == 50                           # zurück auf den Wert davor
     text = logs(mgr, "Lernlauf")[-1]["text"]
@@ -809,8 +823,8 @@ async def test_learning_run_steps_when_the_return_is_steady(hass: HomeAssistant,
 async def test_learning_waits_for_a_moving_return_and_ignores_hot_water(hass: HomeAssistant, cfgdir, freezer):
     _, mgr = await setup(hass)
     knx_backend(hass, {REG13: 100.0})
-    mgr.set_knx(13, REG13)
-    mgr.set_settings({"learn_steps": "100, 50", "learn_max": 60})
+    await attach(mgr, hass, 13, REG13, 100.0)
+    mgr.set_settings({"learn_steps": "100, 50", "learn_min": 40, "learn_max": 60})
     assert mgr.settings["learn_steps"] == [100, 50]
     t = await run(mgr, hass, dt_util.utcnow(), 30, freezer=freezer)
     mgr.start_learning(13)
@@ -841,7 +855,7 @@ async def test_learning_waits_for_a_moving_return_and_ignores_hot_water(hass: Ho
 async def test_learning_restores_the_step_and_logs_outside_changes(hass: HomeAssistant, cfgdir, freezer):
     _, mgr = await setup(hass)
     calls = knx_backend(hass, {REG7: 40.0})
-    mgr.set_knx(7, REG7)
+    await attach(mgr, hass, 7, REG7, 40.0)
     t = await run(mgr, hass, dt_util.utcnow(), 10, freezer=freezer)
     hass.states.async_set(REG7, "60.0")                      # Schieberegler in Home Assistant
     t = await run(mgr, hass, t, 5, freezer=freezer)
@@ -879,8 +893,154 @@ async def test_update_from_032_keeps_everything(hass: HomeAssistant, cfgdir, has
     _, mgr = await setup(hass)
     assert {v: mgr.pos(v) for v in VALVES} == pos and {v: mgr.target(v) for v in VALVES} == pos
     assert mgr.settings["knx"] == {} and mgr.settings["learn_steps"] == [100, 70, 50, 30]
-    assert mgr.settings["learn_min"] == 40 and mgr.settings["learn_max"] == 120
+    assert mgr.settings["learn_min"] == 60 and mgr.settings["learn_max"] == 120     # 40 → 60 beim Update
+    assert mgr.settings["pv_entity"] == "sensor.gesamt_pv_erzeugniss" and mgr.settings["min_pct"] == {}
     assert mgr.data["dir"] == {"7": "zu"} and mgr.close_at(6) == 315
     assert f"Version {VERSION}" in logs(mgr, "System")[0]["text"]
     snap = mgr.snapshot()
     assert all(v["knx"] is None and v["learn"] is None for v in snap["valves"])
+
+
+# ---------------------------------------------------------------- 0.4.1: Automatik
+
+def room_sim(t_now, pct_hist, tau_steps, vl=35.0, out=5.0, a=0.06, b=0.03):
+    """One 5-min step of a slab room: a·u·(VL−T) − b·(T−out) per hour, u acts after a dead time."""
+    from custom_components.fbh_smart_balance.control import pct_to_u
+
+    u = pct_to_u(pct_hist[-1 - tau_steps] if len(pct_hist) > tau_steps else pct_hist[0])
+    return t_now + (a * u * (vl - t_now) - b * (t_now - out)) / 12
+
+
+async def test_automatic_brings_a_room_to_target_and_holds_it(hass: HomeAssistant, cfgdir, freezer):
+    _, mgr = await setup(hass)
+    calls = knx_backend(hass, {REG7: 50.0})
+    await attach(mgr, hass, 7, REG7, 50.0)
+    mgr.set_soll("thea", 20.0)
+    hass.states.async_set(DEFAULT_OUTDOOR, "5.0")
+    with pytest.raises(ValueError):
+        mgr.set_auto("kueche", True)                          # Küche hat noch Handventil
+    mgr.set_auto("thea", True)
+    assert mgr.snapshot()["rooms"][6]["status"] == "auto"
+    t_room, pcts, t = 21.5, [50.0], dt_util.utcnow()
+    temps = []
+    for _ in range(int(72 * 12)):                             # 72 h
+        pcts.append(mgr.pct(7))
+        t_room = room_sim(t_room, pcts, tau_steps=12)
+        set_ist(hass, "thea", round(t_room, 1))               # Fühler misst in 0,1-K-Stufen
+        t += timedelta(minutes=5)
+        freezer.move_to(t)
+        await mgr.async_sample(t)
+        await hass.async_block_till_done()
+        temps.append(t_room)
+    last = temps[-12 * 12:]
+    assert abs(sum(last) / len(last) - 20.0) < 0.2 and max(last) - min(last) < 0.5
+    assert all(p >= 21 for p in pcts[1:])                     # nie unter dem Mindest-Stellwert
+    auto = logs(mgr, "Automatik")
+    assert len(auto) >= 3 and len(auto) < 60 and "Stellwert" in auto[-1]["text"]
+    assert mgr.data["models"].get("thea") is not None         # Modell aus den eigenen Stundenwerten
+    assert len(mgr.data["hist"]) >= 70
+    head, data = rows(cfgdir)
+    mess = [r for r in data if r["typ"] == "Messung"][-1]
+    assert mess["thea_automatik"] == "1" and mess["V7_mindest"] == "21" and mess["thea_durchfluss"] != ""
+    assert all(len(r) == len(head) for r in data)
+    assert any(c == (REG7, mgr.pct(7)) for c in calls[-5:])   # wird regelmäßig neu gesendet
+
+
+async def test_hand_change_pauses_the_automatic(hass: HomeAssistant, cfgdir, freezer):
+    _, mgr = await setup(hass)
+    knx_backend(hass, {REG7: 50.0})
+    await attach(mgr, hass, 7, REG7, 50.0)
+    mgr.set_soll("thea", 20.0)
+    mgr.set_auto("thea", True)
+    set_ist(hass, "thea", 22.0)
+    t = await run(mgr, hass, dt_util.utcnow(), 30, freezer=freezer)
+    assert mgr.pct(7) < 50                                    # zu warm: zu
+    hass.states.async_set(REG7, "80.0")                       # Schieberegler in HA
+    t = await run(mgr, hass, t, 60, freezer=freezer)
+    assert mgr.pct(7) == 80 and "pausiert bis" in logs(mgr, "Stellwert")[-1]["text"]
+    assert "pausiert" in mgr.data["auto"]["thea"]["why"]
+    t = await run(mgr, hass, t, 4 * 60, freezer=freezer)
+    assert mgr.pct(7) < 80                                    # nach 4 h regelt sie wieder
+    mgr.set_auto("thea", False)
+    p = mgr.pct(7)
+    await run(mgr, hass, t, 3 * 60, freezer=freezer)
+    assert mgr.pct(7) == p and logs(mgr, "Automatik")[-1]["text"].startswith("Automatik aus")
+
+
+async def test_no_decision_without_heating_and_min_pct_override(hass: HomeAssistant, cfgdir, freezer):
+    _, mgr = await setup(hass)
+    knx_backend(hass, {REG13: 60.0})
+    await attach(mgr, hass, 13, REG13, 60.0)
+    mgr.set_soll("kueche", 21.0)
+    mgr.set_auto("kueche", True)
+    set_ist(hass, "kueche", 23.0)
+    hass.states.async_set(DEFAULT_HEATING, "heatpump_operationmode_hotwater")
+    t = await run(mgr, hass, dt_util.utcnow(), 60, freezer=freezer)
+    assert mgr.pct(13) == 60 and "Kein Heizbetrieb" in mgr.data["auto"]["kueche"]["why"]
+    hass.states.async_set(DEFAULT_HEATING, HEAT)
+    mgr.set_min_pct(13, 40)
+    assert mgr.min_pct(13) == 40
+    t = await run(mgr, hass, t, 12 * 60, freezer=freezer)
+    assert mgr.pct(13) == 40                                  # zu warm, aber nicht unter den eigenen Mindestwert
+    mgr.set_min_pct(13, None)
+    assert mgr.min_pct(13) == 24
+
+
+async def test_reject_recommendation_and_status_after_turning(hass: HomeAssistant, cfgdir, hass_ws_client):
+    _, mgr = await setup(hass)
+    mgr.set_soll("diele_wohnzimmer", 21.0)
+    assert mgr.snapshot()["rooms"][1]["status"] == "adjust"   # Startstellung aus dem Abgleich offen
+    ws = await hass_ws_client(hass)
+    await ws.send_json({"id": 1, "type": f"{DOMAIN}/reject", "room": "diele_wohnzimmer"})
+    snap = (await ws.receive_json())["result"]
+    assert next(r for r in snap["rooms"] if r["slug"] == "diele_wohnzimmer")["status"] == "measuring"
+    assert mgr.target(1) == mgr.pos(1) and "Abgelehnt: V1" in logs(mgr, "Empfehlung")[-1]["text"]
+    mgr.data["room_status"]["thea"] = "limit"
+    mgr.set_soll("thea", 20.0)
+    mgr.data["room_status"]["thea"] = "limit"
+    mgr.set_valve(7, 337.5)
+    assert mgr.data["room_status"]["thea"] == "measuring"
+
+
+async def test_hourly_values_from_the_old_protocol(hass: HomeAssistant, cfgdir):
+    """First start of 0.4.1: the model starts with the hours that are already in the protocol file."""
+    import csv as _csv
+    from custom_components.fbh_smart_balance import manager as mod
+
+    folder = cfgdir / "fbh_smart_balance"
+    folder.mkdir()
+    head = mod.Manager._header(type("X", (), {})()) if False else None   # noqa: F841
+    cols = ["zeit", "typ", "aussen", "vorlauf", "betrieb", "app_heizbetrieb", "pv", "thea_ist", "thea_lueften",
+            "thea_pause", "V7_grad", "V7_zustand", "V7_modus", "V7_stellwert"]
+    start = dt_util.as_local(dt_util.utcnow()).replace(minute=0, second=0, microsecond=0) - timedelta(hours=50)
+    lines = []
+    t_room = 20.0
+    for k in range(50 * 12):
+        when = start + timedelta(minutes=5 * k)
+        knx = k >= 30 * 12
+        pct = 30.0 if knx else None
+        lines.append([when.strftime("%Y-%m-%d %H:%M:%S"), "Messung", "5,0", "35,0", HEAT, "1", "0",
+                      f"{t_room:.1f}".replace(".", ","), "", "", "315,0", "0,10", "knx" if knx else "hand",
+                      "" if pct is None else "30"])
+        t_room += 0.002 if not knx else -0.001
+    with open(folder / "protokoll.csv", "w", encoding="utf-8", newline="") as h:
+        w = _csv.writer(h, delimiter=";")
+        w.writerow(cols)
+        w.writerows(lines)
+        w.writerow([start.strftime("%Y-%m-%d %H:%M:%S"), "Notiz"] + [""] * (len(cols) - 2))
+    mod._HEADER_OK.clear()
+    _, mgr = await setup(hass)
+    await hass.async_block_till_done()
+    hist = mgr.data["hist"]
+    assert 48 <= len(hist) <= 51
+    early, late = hist[2], hist[-2]
+    assert abs(early["u"]["thea"] - 0.9) < 1e-6 and abs(late["u"]["thea"] - (30 - 5) / 45) < 1e-3
+    assert early["vl"] == 35.0 and early["heat"] == 1.0 and abs(early["T"]["thea"] - 20.0) < 0.2
+    assert "Stundenwerte aus dem Protokoll" in logs(mgr, "System")[-1]["text"]
+
+
+async def test_humidity_of_the_flat(hass: HomeAssistant, cfgdir):
+    hass.states.async_set("sensor.hmip_wall_mounted_thermostat_basic_humidity_humidity_2", "50")
+    hass.states.async_set("sensor.hmip_wandthermostat_katzenwohnzimmer_humidity", "65")
+    _, mgr = await setup(hass)
+    assert mgr.humidity("wohnzimmer_elw") == 50 and mgr.humidity("thea") == 65

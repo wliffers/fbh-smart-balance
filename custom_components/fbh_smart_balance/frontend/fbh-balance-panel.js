@@ -22,6 +22,7 @@ const STATUS = {
   paused: ["Pausiert", "var(--mut)", 5],
   nocalc: ["Keine Empfehlung", "var(--mut)", 5],
   knx: ["Stellantrieb", "var(--mut)", 4],
+  auto: ["Automatik", "var(--ink)", 4],
   ok: ["Passt", "var(--ink)", 4],
 };
 const CHEV = `<svg class="chev" aria-hidden="true" width="8" height="14" viewBox="0 0 8 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 1l6 6-6 6"/></svg>`;
@@ -40,7 +41,7 @@ class FbhBalancePanel extends HTMLElement {
     this._s = {
       data: null, view: "home", room: null, layout: "auto", range: 7,
       edit: null, editVal: 0, note: "", error: "", tab: "rooms", confirmReset: false, editSet: null, pv: null,
-      knx: null, steps: null, pct: null,
+      knx: null, steps: null, pct: null, minEdit: null,
     };
     try { this._s.layout = localStorage.getItem("fbh_balance_layout") || "auto"; } catch (e) { /* ignore */ }
     this.shadowRoot.addEventListener("click", (ev) => this._onClick(ev));
@@ -97,7 +98,7 @@ class FbhBalancePanel extends HTMLElement {
   }
 
   _load() { const s = this._s;
-    if (s.edit === null && s.editSet === null && s.pv === null && s.knx === null && s.steps === null && s.pct === null) this._call("state"); }
+    if (s.edit === null && s.editSet === null && s.pv === null && s.knx === null && s.steps === null && s.pct === null && s.minEdit === null) this._call("state"); }
 
   async _download() {
     try {
@@ -138,6 +139,13 @@ class FbhBalancePanel extends HTMLElement {
       case "pct-cancel": s.pct = null; break;
       case "pct-save": { const p = s.pct; s.pct = null; this._call("set_pct", { valve: p.id, pct: p.val }); return; }
       case "learn": this._call("learn", { valve: Number(el.dataset.v), run: el.dataset.run === "1" }); return;
+      case "auto": this._call("set_auto", { room: el.dataset.v, on: el.dataset.on === "1" }); return;
+      case "reject": this._call("reject", { room: el.dataset.v }); return;
+      case "min-edit": { const id = Number(el.dataset.v); s.minEdit = { id, val: valve(id).min_pct }; break; }
+      case "min-step": s.minEdit.val = Math.min(60, Math.max(5, s.minEdit.val + Number(el.dataset.v))); break;
+      case "min-cancel": s.minEdit = null; break;
+      case "min-save": { const m = s.minEdit; s.minEdit = null; this._call("set_min", { valve: m.id, pct: m.val }); return; }
+      case "min-reset": { const id = Number(el.dataset.v); s.minEdit = null; this._call("set_min", { valve: id, pct: null }); return; }
       case "knx-save": {
         const id = Number(el.dataset.v);
         const val = (s.knx ?? valve(id).knx ?? "").trim(); s.knx = null; s.edit = null;
@@ -235,6 +243,12 @@ class FbhBalancePanel extends HTMLElement {
   }
 
   _statusText(r) {
+    if (r.status === "auto") {
+      const a = r.auto || {};
+      const vs = r.valves.map((id) => this._s.data.valves.find((v) => v.id === id)).filter((v) => v.knx);
+      const pct = vs.length ? vs.map((v) => num(v.pct, 0) + " %").join(" · ") : "";
+      return `Automatik · ${pct}${a.pred !== undefined && a.pred !== null ? " · Prognose " + num(a.pred) + "°" : ""}`;
+    }
     if (r.status === "knx") {
       const run = r.valves.map((id) => this._s.data.valves.find((v) => v.id === id)).filter((v) => v.learn);
       if (run.length) return `Lernlauf läuft: ${run.map((v) => `V${v.id} bei ${v.learn.pct} %`).join(" · ")}`;
@@ -392,9 +406,35 @@ class FbhBalancePanel extends HTMLElement {
       <div class="card valve">
         <div class="line"><span class="t">V${v.id} <span class="sub">${esc(v.schild)}</span></span><span class="val">${v.pct === null ? "–" : num(v.pct, 0) + " %"}</span></div>
         <div class="line sub"><span>Stellantrieb</span><span>${v.pct === null ? "Regler liefert keinen Wert" : ""}</span></div>
+        ${s.minEdit && s.minEdit.id === v.id ? `
+          <div class="lbl" style="margin-top:10px">Mindest-Stellwert</div>
+          <div class="editor"><button class="sq" data-a="min-step" data-v="-1" aria-label="1 Prozent weniger">−</button>
+            <div class="ev"><div class="big">${s.minEdit.val} %</div><div class="sub">darunter stellt die App nie</div></div>
+            <button class="sq" data-a="min-step" data-v="1" aria-label="1 Prozent mehr">+</button></div>
+          <div class="acts"><button class="btn pri" data-a="min-save">Speichern</button><button class="btn" data-a="min-reset" data-v="${v.id}">Aus dem Abgleich</button><button class="btn" data-a="min-cancel">Abbrechen</button></div>`
+        : `<button class="line sub linkrow" data-a="min-edit" data-v="${v.id}"><span>Mindest-Stellwert</span><span>${num(v.min_pct, 0)} % · ${v.min_own ? "eigener Wert" : "aus dem Abgleich"} ›</span></button>`}
         <div class="line sub"><span>Rücklauf ${num(v.rl)} °C · Spreizung ${num(v.spread)} K</span></div>
         ${body}
       </div>`;
+  }
+
+  // Automatik je Raum: Schalter, Prognose, Modellgüte, letzter Grund.
+  _autoCard(r) {
+    const a = r.auto || { on: false };
+    const m = r.model;
+    const quality = !m ? "noch kein Raummodell" : m.ok
+      ? `Raummodell gut (Güte ${num(m.r2, 2)}, Totzeit ${m.tau} h, ${m.n} Stunden)`
+      : `Raummodell noch unsicher (Güte ${num(m.r2, 2)}, ${m.n} Stunden). Bis dahin nach Raumtrend.`;
+    const trend = r.trend === null || r.trend === undefined ? "–" : (r.trend > 0 ? "+" : "") + num(r.trend, 2);
+    return `<div class="card">
+      <div class="line"><span class="lbl" style="margin:0">Automatik</span>
+        <button class="btn ${a.on ? "" : "pri"}" data-a="auto" data-v="${r.slug}" data-on="${a.on ? 0 : 1}">${a.on ? "Ausschalten" : "Einschalten"}</button></div>
+      ${a.on ? `<div class="line sub"><span>${a.mode === "Modell" ? "Prognose" : "Erwartet"}</span><span>${a.pred === undefined ? "–" : num(a.pred, 2) + " °C"}</span></div>` : ""}
+      <div class="line sub"><span>Trend jetzt</span><span>${trend} K/h</span></div>
+      <div class="sub">${esc(quality)}</div>
+      ${a.on && a.why ? `<div class="sub">${esc(a.why)}</div>` : ""}
+      ${a.on ? "" : `<div class="sub">${r.soll === null ? "Erst eine Wunschtemperatur festlegen." : "Aus: der Stellwert bleibt, wie er ist."}</div>`}
+    </div>`;
   }
 
   _valveRow(v) {
@@ -451,7 +491,7 @@ class FbhBalancePanel extends HTMLElement {
           <div class="soll">${num(r.soll)} °C</div>
           <button class="sq" data-a="soll" data-room="${r.slug}" data-v="0.5" aria-label="0,5 Grad mehr">+</button>
         </div>`;
-    const canEval = r.soll !== null && !pending && r.status !== "nocalc" && r.status !== "knx" && r.ist !== null && !r.airing && !r.paused;
+    const canEval = r.soll !== null && !pending && r.status !== "nocalc" && !r.knx && r.ist !== null && !r.airing && !r.paused;
     const since = r.paused ? new Date(r.paused.t).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
     const pause = r.paused
       ? `<div class="card"><div class="fine">Pausiert seit ${since}${r.paused.why ? " · " + esc(r.paused.why) : ""}</div>
@@ -468,14 +508,16 @@ class FbhBalancePanel extends HTMLElement {
         <div class="fine">Außen ${num(d.outdoor)} °C · Vorlauf ${num(d.vl)} °C</div>
       </div>
       <div class="card"><div class="fine">Wunschtemperatur</div>${soll}</div>
+      ${r.knx ? this._autoCard(r) : ""}
       ${r.note ? `<div class="card dark"><div class="fine">Grund</div><div>${esc(r.note)}</div></div>` : ""}
-      <div class="cap">Ventile${r.status === "knx" ? "" : vs.length > 1 ? ` · ${vs.length} Kreise, pro Schritt wird eines verstellt` : ""}</div>
+      <div class="cap">Ventile${r.knx ? "" : vs.length > 1 ? ` · ${vs.length} Kreise, pro Schritt wird eines verstellt` : ""}</div>
       ${vs.map((v) => this._valveRow(v)).join("")}
       ${pending > 1 ? `<button class="btn pri wide" data-a="apply" data-v="${r.slug}">Alle wie angezeigt eingestellt</button>` : ""}
+      ${pending && !r.knx ? `<button class="btn wide" data-a="reject" data-v="${r.slug}">Empfehlung ablehnen</button>` : ""}
       ${canEval ? `<button class="btn ${pending ? "" : "pri"} wide" data-a="evaluate" data-v="${r.slug}">Jetzt bewerten</button>` : ""}
       ${pause}
       <label class="chk"><input type="checkbox" data-a="foreign" data-v="${r.slug}" ${r.foreign ? "checked" : ""}> Raum wird fremdbeheizt (Durchleitungen, Geräte). Zu warm bei geschlossenen Ventilen ist dann kein Fehler.</label>
-      ${r.status === "knx" ? `<div class="foot">Ventile mit Stellantrieb bekommen einen Stellwert in Prozent. Der Aktor taktet: bei 50 % ist der Antrieb die halbe Zeit bestromt. Der Lernlauf fährt die Stufen ab und misst je Stufe den Rücklauf. Abtauung und Warmwasser zählen nicht zur Stufenzeit. Geregelt wird noch nicht: nach dem Lernlauf steht wieder der Wert von vorher.</div>` : ""}
+      ${r.status === "knx" || r.status === "auto" ? `<div class="foot">Ventile mit Stellantrieb bekommen einen Stellwert in Prozent. Der Aktor taktet: bei 50 % ist der Antrieb die halbe Zeit bestromt. Der Lernlauf fährt die Stufen ab und misst je Stufe den Rücklauf. Abtauung und Warmwasser zählen nicht zur Stufenzeit. Die Automatik rechnet vor, wo der Raum in einigen Stunden steht, und wählt den Stellwert, der am nächsten an Soll landet. Weit weg vom Soll ein großer Schritt, nah dran ein Prozent oder keiner. Nie unter dem Mindest-Stellwert. Ein Handeingriff pausiert sie für 4 Stunden.</div>` : ""}
       <div class="foot">Stellung immer ab offen (Stift berührt). Bis 0 U + 292,5° sind die Ventile praktisch offen, geregelt wird ab 0 U + 315° in Schritten von 22,5°, eintragen lassen sich auch halbe Rasten. Ob ein Ventil offen, gedrosselt oder zu ist, misst die App am Rücklauf, sobald er nach dem Drehen ruhig ist. Lüften und Abtauung werden erkannt und nicht bewertet. Alles wird protokolliert.</div>`;
   }
 
@@ -510,7 +552,7 @@ class FbhBalancePanel extends HTMLElement {
     const s = this._s;
     const d = s.data;
     const ranges = [[7, "7 Tage"], [30, "30 Tage"], [90, "90 Tage"], [0, "Alles"]];
-    const color = (t) => (t === "Auffällig" || t === "Grenze" || t === "Schließpunkt" || t === "Lüften" || t === "Heizkurve" ? "var(--amb)" : t === "Empfehlung" || t === "Lernlauf" ? "var(--acc)" : "var(--ink)");
+    const color = (t) => (t === "Auffällig" || t === "Grenze" || t === "Schließpunkt" || t === "Lüften" || t === "Heizkurve" ? "var(--amb)" : t === "Empfehlung" || t === "Lernlauf" || t === "Automatik" ? "var(--acc)" : "var(--ink)");
     const time = (iso) => new Date(iso).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
     return `
       <h2>Protokoll</h2>
@@ -571,6 +613,7 @@ class FbhBalancePanel extends HTMLElement {
       </div>
       ${this._settingRow("learn_min", "Je Stufe mindestens (Heizbetrieb)", `${num(d.settings.learn_min, 0)} min`)}
       ${this._settingRow("learn_max", "Je Stufe höchstens", `${num(d.settings.learn_max, 0)} min`)}
+      <div class="card"><div class="lbl">Raummodell</div><div class="sub">${d.hist_hours} Stundenwerte gesammelt (bis 240). Jede volle Stunde wird das Modell je Raum neu berechnet: Vorlauf, Außentemperatur, PV und Durchfluss gegen die Raumtemperatur.</div></div>
       <div class="cap">Handventile</div>
       <div class="card">
         <div class="lbl">Schließpunkt je Ventil</div>
@@ -714,6 +757,7 @@ textarea,input[type=text]{width:100%;box-sizing:border-box;border-radius:11px;bo
 .vrow .editor,.vrow .acts,.vrow .dial,.vrow .chk,.vrow .knxbox,.vrow .knxnote{margin-left:16px;margin-right:16px}
 .knxbox{border-top:1px solid var(--hair);padding:12px 0 8px;margin-top:8px}
 .sub b{color:var(--acc);font-weight:600}
+.linkrow{width:100%;border:0;background:transparent;padding:6px 0;text-align:left;font-size:.875rem;color:var(--mut)}
 .nw{white-space:nowrap}
 .rt{text-align:right}
 .vrow .acts{margin-bottom:8px}

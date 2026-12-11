@@ -31,6 +31,19 @@ Ein Ventil mit Stellantrieb (z. B. thermischer Antrieb an einem KNX-Heizungsakto
 - Ergebnis je Stufe: Rücklauf, Spreizung, Raumtemperatur und deren Trend. Es steht im Raum, im Protokoll und im Export (`V…_modus`, `V…_stellwert`, `V…_lernstufe`).
 - Räume, deren Ventile alle einen Stellantrieb haben, bekommen keine Hand-Empfehlungen mehr. Geregelt wird in dieser Version noch nicht.
 
+## Automatik (ab 0.4.1)
+
+Für Räume, deren Ventile alle einen Stellantrieb haben.
+
+- Im Raum **Automatik → Einschalten**. Voraussetzung: Wunschtemperatur gesetzt.
+- Die App sammelt Stundenwerte (Raumtemperatur, Durchfluss-Anteil, Vorlauf, Außentemperatur, PV) und rechnet daraus je Raum ein Modell mit Totzeit des Estrichs. Beim ersten Start werden die Stunden aus dem vorhandenen Protokoll übernommen. Das Modell wird jede volle Stunde neu berechnet.
+- Alle 15 Minuten rechnet sie vor, wo der Raum nach Totzeit + 3 h steht, für jeden Stellwert in 1-%-Schritten, und nimmt den, der am nächsten an Soll landet. Jede Änderung kostet etwas: weit weg vom Soll großer Schritt, nah dran 1 % oder keiner.
+- Solange das Modell zu unsicher ist (Güte unter 0,25 oder weniger als 24 Stunden), regelt sie vorsichtig nach dem Raumtrend.
+- **Mindest-Stellwert** je Ventil: 15 % + 10 % × Durchfluss laut Abgleich ÷ größter Durchfluss (15–25 %). Je Ventil änderbar. Darunter stellt die App nie: Dauerdurchfluss.
+- Keine Entscheidung bei Abtauung, Warmwasser, Lüften, Pause oder während eines Lernlaufs. Ein Handeingriff (Regler in HA oder App) pausiert die Automatik für 4 Stunden.
+- Stellwerte werden alle 15 Minuten neu gesendet. Dann kann im Aktor der Notbetrieb eingeschaltet werden (Ausfall nach 30 min → fester Stellwert).
+- Jede Entscheidung steht mit Grund im Protokoll. Export: `…_automatik`, `…_prognose`, `…_durchfluss`, `…_modell_r2`, `…_modell_totzeit`, `V…_mindest`.
+
 ## Installation (HACS)
 
 1. HACS → ⋮ → **Benutzerdefinierte Repositories** → URL dieses Repos, Typ **Integration** → Hinzufügen.

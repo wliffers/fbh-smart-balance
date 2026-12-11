@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "fbh_smart_balance"
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 
 CONF_VL = "vl_entity"
 CONF_OUTDOOR = "outdoor_entity"
@@ -42,8 +42,13 @@ TREND_WAIT_HOURS = 2        # ... um diese Zeit
 TREND_MAX_WAITS = 12        # ... höchstens so oft
 STEADY_K = 0.3              # Rücklauf gilt als ruhig, wenn er sich in 30 min um weniger ändert
 CURVE_HINT_ROOMS = 2        # so viele Räume mit offenen Ventilen zu kalt = Hinweis auf die Heizkurve
-LEARN_STEADY_K = 0.2        # Lernlauf: Rücklauf gilt als ruhig, wenn sich sein Mittel so wenig ändert ...
-LEARN_WINDOW_MIN = 20       # ... zwischen zwei aufeinanderfolgenden Fenstern dieser Länge
+LEARN_STEADY_K = 0.1        # Lernlauf: Spreizung gilt als ruhig, wenn sich ihr Mittel so wenig ändert ...
+LEARN_WINDOW_MIN = 15       # ... zwischen zwei aufeinanderfolgenden Fenstern dieser Länge
+HIST_KEEP_HOURS = 240       # Stundenwerte für das Raummodell (10 Tage)
+AUTO_CHECK_MIN = 15         # Automatik prüft so oft
+AUTO_HOLD_HOURS = 4         # nach einem Handeingriff pausiert die Automatik so lange
+RESEND_MIN = 15             # Stellwerte so oft neu senden (für den Notbetrieb im Aktor)
+DEFAULT_PV = "sensor.gesamt_pv_erzeugniss"
 
 DEFAULT_SETTINGS: dict = {
     "travel_deg": 630.0,        # Stellweg: Stift berührt (offen) bis Anschlag = 1 U + 270°
@@ -56,8 +61,9 @@ DEFAULT_SETTINGS: dict = {
     "keep_flow": True,          # Kreise nie ganz schließen: letzter Schritt bleibt eine halbe Raste vor zu
     "pv_entity": "",            # optional: PV-Leistung oder Einstrahlung für das Protokoll
     "knx": {},                  # Ventil -> Regler in Home Assistant (number.…), der den Stellantrieb in % stellt
+    "min_pct": {},              # Ventil -> eigener Mindest-Stellwert, sonst aus dem Abgleich
     "learn_steps": [100, 70, 50, 30],  # Lernlauf: Stellwerte in dieser Reihenfolge
-    "learn_min": 40,            # Minuten Heizbetrieb je Stufe mindestens
+    "learn_min": 60,            # Minuten Heizbetrieb je Stufe mindestens
     "learn_max": 120,           # ... und höchstens, wenn der Rücklauf nicht zur Ruhe kommt
 }
 
@@ -117,6 +123,13 @@ ROOMS: list[dict] = [
 
 ROOM_BY_SLUG = {r["slug"]: r for r in ROOMS}
 
+# Feuchte, wo der Name nicht zum Temperatursensor passt
+HUMIDITY: dict[str, str] = {
+    "wohnzimmer_elw": "sensor.hmip_wall_mounted_thermostat_basic_humidity_humidity_2",
+    "bad_elw": "sensor.hmip_wall_mounted_thermostat_basic_humidity_humidity",
+    "thea": "sensor.hmip_wandthermostat_katzenwohnzimmer_humidity",
+}
+
 # Zusätzliche Messwerte nur für das Protokoll: (Spalte, Sensor, Nachkommastellen). Fehlt ein Sensor, bleibt die Spalte leer.
 EXTRA_SENSORS: list[tuple[str, str, int]] = [
     ("wp_waermeleistung", "sensor.wh_warmepumpe_evoblock_warmeleistung", 0),
@@ -128,6 +141,11 @@ EXTRA_SENSORS: list[tuple[str, str, int]] = [
     ("wp_verdampfung", "sensor.wh_warmepumpe_evoblock_verdampfungstemperatur", 1),
     ("wp_warmwasser", "sensor.wh_warmwasser_evoblock_warmwassertemperatur", 1),
     ("aussen_fein", "sensor.hmip_temperatur_und_luftfeuchtigkeitssensor_aussen_temperature", 1),
+]
+# ab 0.4.1, hinten angehängt
+EXTRA_SENSORS_2: list[tuple[str, str, int]] = [
+    ("sonne_hoehe", "sensor.sun_solar_elevation", 1),
+    ("pv_prognose_stunde", "sensor.solcast_pv_forecast_prognose_nachste_stunde", 0),
 ]
 
 EVENT_HEADER = ["zeit", "typ", "raum", "ventil", "text", "vorher", "nachher", "empfohlen"]

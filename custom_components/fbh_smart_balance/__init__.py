@@ -53,7 +53,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.http.register_view(ExportView())
         for handler in (ws_state, ws_set_valve, ws_apply_room, ws_evaluate_room, ws_set_soll, ws_set_excluded,
                         ws_set_foreign, ws_set_pause, ws_set_settings, ws_note, ws_reset_learning,
-                        ws_set_knx, ws_set_pct, ws_learn):
+                        ws_set_knx, ws_set_pct, ws_learn, ws_set_auto, ws_set_min, ws_reject):
             websocket_api.async_register_command(hass, handler)
         domain_data["static"] = True
 
@@ -224,3 +224,26 @@ def ws_set_pct(hass, connection, msg) -> None:
 def ws_learn(hass, connection, msg) -> None:
     _run(hass, connection, msg,
          lambda m: m.start_learning(msg["valve"]) if msg["run"] else m.stop_learning(msg["valve"]))
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): f"{DOMAIN}/set_auto", vol.Required("room"): str, vol.Required("on"): bool}
+)
+@callback
+def ws_set_auto(hass, connection, msg) -> None:
+    _run(hass, connection, msg, lambda m: m.set_auto(msg["room"], msg["on"]))
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): f"{DOMAIN}/set_min", vol.Required("valve"): int,
+     vol.Required("pct"): vol.Any(None, vol.Coerce(float))}
+)
+@callback
+def ws_set_min(hass, connection, msg) -> None:
+    _run(hass, connection, msg, lambda m: m.set_min_pct(msg["valve"], msg["pct"]))
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/reject", vol.Required("room"): str})
+@callback
+def ws_reject(hass, connection, msg) -> None:
+    _run(hass, connection, msg, lambda m: m.reject(msg["room"]))
