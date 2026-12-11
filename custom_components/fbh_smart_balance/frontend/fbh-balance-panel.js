@@ -41,7 +41,7 @@ class FbhBalancePanel extends HTMLElement {
     this._s = {
       data: null, view: "home", room: null, layout: "auto", range: 7,
       edit: null, editVal: 0, note: "", error: "", tab: "rooms", confirmReset: false, editSet: null, pv: null,
-      knx: null, steps: null, pct: null, minEdit: null,
+      knx: null, steps: null, pct: null, minEdit: null, flow: null, flowMin: null, totalEdit: null,
     };
     try { this._s.layout = localStorage.getItem("fbh_balance_layout") || "auto"; } catch (e) { /* ignore */ }
     this.shadowRoot.addEventListener("click", (ev) => this._onClick(ev));
@@ -50,6 +50,8 @@ class FbhBalancePanel extends HTMLElement {
       if (ev.target.dataset.a === "pv") this._s.pv = ev.target.value;
       if (ev.target.dataset.a === "knx") this._s.knx = ev.target.value;
       if (ev.target.dataset.a === "steps") this._s.steps = ev.target.value;
+      if (ev.target.dataset.a === "flow") this._s.flow = ev.target.value;
+      if (ev.target.dataset.a === "flow-min") this._s.flowMin = ev.target.value;
     });
   }
 
@@ -98,7 +100,8 @@ class FbhBalancePanel extends HTMLElement {
   }
 
   _load() { const s = this._s;
-    if (s.edit === null && s.editSet === null && s.pv === null && s.knx === null && s.steps === null && s.pct === null && s.minEdit === null) this._call("state"); }
+    if (s.edit === null && s.editSet === null && s.pv === null && s.knx === null && s.steps === null && s.pct === null && s.minEdit === null
+      && s.flow === null && s.flowMin === null && s.totalEdit === null) this._call("state"); }
 
   async _download() {
     try {
@@ -131,8 +134,8 @@ class FbhBalancePanel extends HTMLElement {
         s.layout = el.dataset.v;
         try { localStorage.setItem("fbh_balance_layout", s.layout); } catch (e) { /* ignore */ }
         break;
-      case "view": s.view = el.dataset.v; s.edit = null; s.editSet = null; s.confirmReset = false; s.pv = null; s.knx = null; s.steps = null; s.pct = null; break;
-      case "tab": s.tab = el.dataset.v; s.edit = null; s.editSet = null; s.confirmReset = false; s.pv = null; s.knx = null; s.steps = null; s.pct = null; break;
+      case "view": s.view = el.dataset.v; s.edit = null; s.editSet = null; s.confirmReset = false; s.pv = null; s.knx = null; s.steps = null; s.pct = null; s.flow = null; s.flowMin = null; s.totalEdit = null; break;
+      case "tab": s.tab = el.dataset.v; s.edit = null; s.editSet = null; s.confirmReset = false; s.pv = null; s.knx = null; s.steps = null; s.pct = null; s.flow = null; s.flowMin = null; s.totalEdit = null; break;
       case "room": s.room = el.dataset.v; s.view = "room"; s.tab = "rooms"; s.edit = null; s.pct = null; break;
       case "pct-edit": { const id = Number(el.dataset.v); s.pct = { id, val: Math.round(valve(id).pct ?? 0) }; break; }
       case "pct-step": s.pct.val = Math.min(100, Math.max(0, s.pct.val + Number(el.dataset.v))); break;
@@ -141,6 +144,18 @@ class FbhBalancePanel extends HTMLElement {
       case "learn": this._call("learn", { valve: Number(el.dataset.v), run: el.dataset.run === "1" }); return;
       case "auto": this._call("set_auto", { room: el.dataset.v, on: el.dataset.on === "1" }); return;
       case "reject": this._call("reject", { room: el.dataset.v }); return;
+      case "curve": this._call("set_curve", { valve: Number(el.dataset.v), action: el.dataset.do }); return;
+      case "leit": this._call("set_leitraum", { unit: el.dataset.v }); return;
+      case "total-edit": s.totalEdit = d.settings.safety.min_total; break;
+      case "total-step": s.totalEdit = Math.min(95, Math.max(0, s.totalEdit + Number(el.dataset.v))); break;
+      case "total-cancel": s.totalEdit = null; break;
+      case "total-save": { const v = s.totalEdit; s.totalEdit = null; this._call("set_safety", { safety: { min_total: v } }); return; }
+      case "flow-save": {
+        const ent = (s.flow ?? d.settings.safety.flow_entity ?? "").trim();
+        const raw = (s.flowMin ?? (d.settings.safety.flow_min ?? "")).toString().trim().replace(",", ".");
+        s.flow = null; s.flowMin = null;
+        this._call("set_safety", { safety: { flow_entity: ent, flow_min: raw === "" ? null : Number(raw) } }); return;
+      }
       case "min-edit": { const id = Number(el.dataset.v); s.minEdit = { id, val: valve(id).min_pct }; break; }
       case "min-step": s.minEdit.val = Math.min(60, Math.max(5, s.minEdit.val + Number(el.dataset.v))); break;
       case "min-cancel": s.minEdit = null; break;
@@ -247,7 +262,7 @@ class FbhBalancePanel extends HTMLElement {
       const a = r.auto || {};
       const vs = r.valves.map((id) => this._s.data.valves.find((v) => v.id === id)).filter((v) => v.knx);
       const pct = vs.length ? vs.map((v) => num(v.pct, 0) + " %").join(" · ") : "";
-      return `Automatik · ${pct}${a.pred !== undefined && a.pred !== null ? " · Prognose " + num(a.pred) + "°" : ""}`;
+      return `Automatik · ${pct}${a.pred !== undefined && a.pred !== null ? " · Prognose " + num(a.pred) + "°" : ""}${r.zone ? " · Zone " + r.zone : ""}`;
     }
     if (r.status === "knx") {
       const run = r.valves.map((id) => this._s.data.valves.find((v) => v.id === id)).filter((v) => v.learn);
@@ -296,7 +311,7 @@ class FbhBalancePanel extends HTMLElement {
         <div class="sub">${esc(todo.map((v) => `V${v.id} auf ${v.target_txt}`).join(" · "))}</div></div>
         <span class="pill">Öffnen</span>
       </button>` : "";
-    return `${this._tiles()}${hint}${this._curveHint()}<div class="cap">Räume</div>${this._roomList()}
+    return `${this._tiles()}${hint}${this._curveHint()}${this._curveEval()}<div class="cap">Räume</div>${this._roomList()}
       <div class="foot">Messung alle 5 min. Lüften, Abtauung, Warmwasser und pausierte Räume zählen nicht.</div>`;
   }
 
@@ -308,6 +323,21 @@ class FbhBalancePanel extends HTMLElement {
       <div>${c.length} Räume sind zu kalt, obwohl ihre Ventile offen sind.</div>
       <div class="sub">${esc(c.map((x) => `${x.name} ${num(x.diff)} K`).join(" · "))}</div>
       <div class="sub">Mehr als offen geht nicht. Entweder Heizkurve etwas steiler stellen oder Wunschtemperatur senken.</div></div>`;
+  }
+
+  // Heizkurve am Leitraum bewertet: der Raum, der am meisten braucht, soll offen sein und gerade sein Soll erreichen.
+  _curveEval() {
+    const d = this._s.data;
+    const e = d.curve_eval || {};
+    if (!e.verdict) return "";
+    const col = e.verdict === "passt" ? "var(--ink)" : "var(--amb)";
+    const head = e.verdict === "hoch" ? `Heizkurve: Vorlauf etwa ${num(e.dvl)} K senken` : e.verdict === "tief" ? "Heizkurve: etwas anheben" : "Heizkurve passt";
+    const name = (k) => (d.units.find((u) => u.key === k) || {}).name || k;
+    const units = (e.units || []).slice().sort((a, b) => b.u - a.u);
+    return `<div class="card"><div class="lbl" style="color:${col}">${esc(head)}</div>
+      <div class="sub">${esc(e.text)}</div>
+      ${units.length ? units.map((u) => `<div class="line sub"><span>${u.unit === e.leit ? "<b>" + esc(u.name) + "</b> · Leitraum" : esc(u.name)}</span><span>${Math.round(u.u * 100)} % Wirkung · ${u.dev > 0 ? "+" : ""}${num(u.dev)} K</span></div>`).join("") : ""}
+      <div class="sub">Mittel der letzten 24 h Heizbetrieb. ${d.leitraum ? "Fester Leitraum: " + esc(name(d.leitraum)) + "." : "Leitraum wird erkannt (Einstellungen)."} Nur ein Vorschlag, die Heizkurve stellst du an der Wärmepumpe.</div></div>`;
   }
 
   // Drehscheibe: 0° oben, im Uhrzeigersinn = zudrehen. Zeigt Stellung jetzt, Ziel und den Drehweg.
@@ -371,6 +401,35 @@ class FbhBalancePanel extends HTMLElement {
     return steps.map((r) => `<div class="line sub"><span class="nw">${r.pct} %</span><span class="rt">RL ${num(r.rl)} °C · Spreizung ${num(r.sp)} K · ${r.min} min${r.steady ? "" : " · nicht ruhig"}</span></div>`).join("");
   }
 
+  // Kennlinie: Stellwert (x) gegen Wirkung (y). Linie = aktiv, gestrichelt = Vorschlag, Punkte = Schätzung aus dem Lernlauf.
+  _curveSvg(vc) {
+    const W = 260, H = 110, L = 30, B = 20, T = 8, R = 8;
+    const x = (p) => L + (p / 100) * (W - L - R), y = (u) => T + (1 - u) * (H - T - B);
+    const fn = (c) => (p) => { if (p <= 0) return 0; if (p >= c.p1) return 1; if (p <= c.p0) return 0.02; return Math.max(0.02, Math.min(1, Math.pow((p - c.p0) / (c.p1 - c.p0), c.g))); };
+    const path = (c) => { const f = fn(c); let d = ""; for (let p = 0; p <= 100; p += 1) d += `${p ? "L" : "M"}${x(p).toFixed(1)},${y(f(p)).toFixed(1)}`; return d; };
+    const grid = [0, 25, 50, 75, 100].map((p) => `<line x1="${x(p)}" y1="${T}" x2="${x(p)}" y2="${H - B}" stroke="var(--hair)"/><text x="${x(p)}" y="${H - 6}" font-size="9" text-anchor="middle" fill="var(--mut)">${p}</text>`).join("");
+    const ylab = [0, 0.5, 1].map((u) => `<text x="${L - 4}" y="${y(u) + 3}" font-size="9" text-anchor="end" fill="var(--mut)">${u * 100}</text>`).join("");
+    const pts = (vc.pts || []).map(([p, q]) => `<circle cx="${x(p)}" cy="${y(Math.min(1.1, q))}" r="3" fill="var(--amb)"/>`).join("");
+    return `<svg viewBox="0 0 ${W} ${H}" width="100%" style="max-width:340px" role="img" aria-label="Kennlinie: Stellwert gegen Wirkung">
+      ${grid}${ylab}
+      ${vc.cand ? `<path d="${path(vc.cand)}" fill="none" stroke="var(--amb)" stroke-width="2" stroke-dasharray="4 3"/>` : ""}
+      <path d="${path(vc.active)}" fill="none" stroke="var(--acc)" stroke-width="2.5"/>${pts}</svg>
+      <div class="fine">x: Stellwert % · y: Wirkung % · Linie aktiv${vc.cand ? " · gestrichelt Vorschlag" : ""}${vc.pts && vc.pts.length ? " · Punkte: Schätzung je Lernstufe" : ""}</div>`;
+  }
+
+  _curveBox(v) {
+    const vc = v.vcurve;
+    if (!vc) return "";
+    const notes = [vc.why, vc.check, vc.room_check].filter((x) => x);
+    return `<div class="lbl" style="margin-top:12px">Kennlinie</div>
+      ${this._curveSvg(vc)}
+      <div class="sub">${esc(vc.text)}</div>
+      ${vc.cand ? `<div class="sub" style="color:var(--amb)">Vorschlag: ${esc(vc.cand_text)}. Wird übernommen, sobald die Raumreaktion ihn bestätigt.</div>
+        <div class="acts"><button class="btn pri" data-a="curve" data-v="${v.id}" data-do="accept">Vorschlag jetzt übernehmen</button></div>` : ""}
+      ${notes.map((t) => `<div class="sub">${esc(t)}</div>`).join("")}
+      ${vc.active.src !== "Annahme" ? `<div class="acts"><button class="btn" data-a="curve" data-v="${v.id}" data-do="reset">Zurück auf die Annahme</button></div>` : ""}`;
+  }
+
   // Ventil mit Stellantrieb: Stellwert in Prozent, Lernlauf.
   _knxRow(v) {
     const s = this._s;
@@ -400,7 +459,8 @@ class FbhBalancePanel extends HTMLElement {
           <button class="btn" data-a="pct-edit" data-v="${v.id}">Stellwert ändern</button>
           <button class="btn pri" data-a="learn" data-v="${v.id}" data-run="1">Lernlauf starten</button>
         </div>
-        ${c && c.steps.length ? `<div class="lbl" style="margin-top:12px">Lernlauf vom ${when}${c.done ? "" : " (abgebrochen)"}</div>${this._curveTable(c.steps)}` : ""}`;
+        ${c && c.steps.length ? `<div class="lbl" style="margin-top:12px">Lernlauf vom ${when}${c.done ? "" : " (abgebrochen)"}</div>${this._curveTable(c.steps)}` : ""}
+        ${this._curveBox(v)}`;
     }
     return `
       <div class="card valve">
@@ -413,28 +473,47 @@ class FbhBalancePanel extends HTMLElement {
             <button class="sq" data-a="min-step" data-v="1" aria-label="1 Prozent mehr">+</button></div>
           <div class="acts"><button class="btn pri" data-a="min-save">Speichern</button><button class="btn" data-a="min-reset" data-v="${v.id}">Aus dem Abgleich</button><button class="btn" data-a="min-cancel">Abbrechen</button></div>`
         : `<button class="line sub linkrow" data-a="min-edit" data-v="${v.id}"><span>Mindest-Stellwert</span><span>${num(v.min_pct, 0)} % · ${v.min_own ? "eigener Wert" : "aus dem Abgleich"} ›</span></button>`}
-        <div class="line sub"><span>Rücklauf ${num(v.rl)} °C · Spreizung ${num(v.spread)} K</span></div>
+        ${v.base_pct !== null && v.base_pct !== undefined ? `<div class="line sub"><span>Grundstellung</span><span>${num(v.base_pct, 0)} %${v.pct !== null ? " · jetzt " + (v.pct - v.base_pct > 0 ? "+" : v.pct - v.base_pct < 0 ? "−" : "") + num(Math.abs(v.pct - v.base_pct), 0) + " %" : ""}</span></div>` : ""}
+        <div class="line sub"><span>Rücklauf ${num(v.rl)} °C · Spreizung ${num(v.spread)} K</span><span>${v.effect === null ? "" : "Wirkung " + Math.round(v.effect * 100) + " %"}</span></div>
         ${body}
       </div>`;
   }
 
-  // Automatik je Raum: Schalter, Prognose, Modellgüte, letzter Grund.
+  // Automatik je Raum oder Zone: Schalter, Grundstellung, Prognose, Modellgüte, letzter Grund.
   _autoCard(r) {
-    const a = r.auto || { on: false };
-    const m = r.model;
+    const u = r.unit_view || {};
+    const a = u.auto || { on: false };
+    const m = u.model;
     const quality = !m ? "noch kein Raummodell" : m.ok
       ? `Raummodell gut (Güte ${num(m.r2, 2)}, Totzeit ${m.tau} h, ${m.n} Stunden)`
       : `Raummodell noch unsicher (Güte ${num(m.r2, 2)}, ${m.n} Stunden). Bis dahin nach Raumtrend.`;
-    const trend = r.trend === null || r.trend === undefined ? "–" : (r.trend > 0 ? "+" : "") + num(r.trend, 2);
+    const trend = u.trend === null || u.trend === undefined ? "–" : (u.trend > 0 ? "+" : "") + num(u.trend, 2);
+    const next = a.base_next ? new Date(a.base_next).toLocaleString("de-DE", { weekday: "short", hour: "2-digit", minute: "2-digit" }) : "";
     return `<div class="card">
-      <div class="line"><span class="lbl" style="margin:0">Automatik</span>
+      <div class="line"><span class="lbl" style="margin:0">Automatik${u.zone ? " · Zone " + esc(u.name) : ""}</span>
         <button class="btn ${a.on ? "" : "pri"}" data-a="auto" data-v="${r.slug}" data-on="${a.on ? 0 : 1}">${a.on ? "Ausschalten" : "Einschalten"}</button></div>
+      ${u.zone ? `<div class="sub">${esc(r.zone_text)}: geregelt wird das Mittel aller Räume der Zone.</div>` : ""}
+      ${a.on && a.base_txt ? `<div class="line sub"><span>Grundstellung${a.base_fixed ? " (Leitraum, bleibt offen)" : ""}</span><span>${esc(a.base_txt)}</span></div>
+        <div class="line sub"><span>Korrektur jetzt</span><span>${a.corr === null || a.corr === undefined ? "–" : (a.corr > 0 ? "+" : "") + Math.round(a.corr * 100) + " % Wirkung"}</span></div>
+        ${a.base_fixed ? "" : `<div class="line sub"><span>Nachführen</span><span>ab ${esc(next)}, höchstens 10 %</span></div>`}` : ""}
       ${a.on ? `<div class="line sub"><span>${a.mode === "Modell" ? "Prognose" : "Erwartet"}</span><span>${a.pred === undefined ? "–" : num(a.pred, 2) + " °C"}</span></div>` : ""}
       <div class="line sub"><span>Trend jetzt</span><span>${trend} K/h</span></div>
+      <div class="line sub"><span>Schritt höchstens / Korrektur bis</span><span>${Math.round(u.max_du * 100)} % / ± ${Math.round(u.corr_max * 100)} %</span></div>
       <div class="sub">${esc(quality)}</div>
       ${a.on && a.why ? `<div class="sub">${esc(a.why)}</div>` : ""}
       ${a.on ? "" : `<div class="sub">${r.soll === null ? "Erst eine Wunschtemperatur festlegen." : "Aus: der Stellwert bleibt, wie er ist."}</div>`}
     </div>`;
+  }
+
+  // Reserve und Zone für jeden Raum: warum die App vorsichtig oder mutig stellt.
+  _designCard(r) {
+    const d = r.design || {};
+    const res = r.reserve === null || r.reserve === undefined ? "keine (Heizlast negativ: wird mitgeheizt)" : `${num(r.reserve, 1)} · ${r.reserve_class}`;
+    const meaning = { knapp: "Fußboden reicht gerade: kaum drosseln, Mindest-Stellwert mindestens 30 %.", mittel: "normal drosseln.", viel: "viel Fläche für die Heizlast: tiefer starten, größere Schritte.", unbekannt: "" }[r.reserve_class] || "";
+    return `<div class="card"><div class="line sub"><span>Reserve laut Heizlast</span><span>${esc(res)}</span></div>
+      <div class="fine">${esc(d.quelle || "")}${meaning ? " · " + esc(meaning) : ""}</div>
+      ${d.note ? `<div class="sub" style="color:var(--amb)">${esc(d.note)}</div>` : ""}
+      ${r.zone && !r.unit_knx ? `<div class="sub">Teil der Zone ${esc(r.zone)}: ${esc(r.zone_text)}. Bewertet wird das Mittel der Zone, empfohlen wird ein Ventil der ganzen Zone.</div>` : ""}</div>`;
   }
 
   _valveRow(v) {
@@ -506,18 +585,20 @@ class FbhBalancePanel extends HTMLElement {
         <div class="temp">${num(r.ist)}°</div>
         <div class="sub" style="color:${STATUS[r.status][1]}">${esc(this._statusText(r))}</div>
         <div class="fine">Außen ${num(d.outdoor)} °C · Vorlauf ${num(d.vl)} °C</div>
+        ${r.zone ? `<div class="fine">Zone ${esc(r.zone)}: bewertet zusammen mit ${esc((r.zone_rooms || []).filter((x) => x !== r.slug).map((x) => (d.rooms.find((y) => y.slug === x) || {}).name || x).join(", "))}</div>` : ""}
       </div>
       <div class="card"><div class="fine">Wunschtemperatur</div>${soll}</div>
-      ${r.knx ? this._autoCard(r) : ""}
+      ${r.unit_knx ? this._autoCard(r) : ""}
       ${r.note ? `<div class="card dark"><div class="fine">Grund</div><div>${esc(r.note)}</div></div>` : ""}
       <div class="cap">Ventile${r.knx ? "" : vs.length > 1 ? ` · ${vs.length} Kreise, pro Schritt wird eines verstellt` : ""}</div>
       ${vs.map((v) => this._valveRow(v)).join("")}
       ${pending > 1 ? `<button class="btn pri wide" data-a="apply" data-v="${r.slug}">Alle wie angezeigt eingestellt</button>` : ""}
       ${pending && !r.knx ? `<button class="btn wide" data-a="reject" data-v="${r.slug}">Empfehlung ablehnen</button>` : ""}
       ${canEval ? `<button class="btn ${pending ? "" : "pri"} wide" data-a="evaluate" data-v="${r.slug}">Jetzt bewerten</button>` : ""}
+      ${this._designCard(r)}
       ${pause}
       <label class="chk"><input type="checkbox" data-a="foreign" data-v="${r.slug}" ${r.foreign ? "checked" : ""}> Raum wird fremdbeheizt (Durchleitungen, Geräte). Zu warm bei geschlossenen Ventilen ist dann kein Fehler.</label>
-      ${r.status === "knx" || r.status === "auto" ? `<div class="foot">Ventile mit Stellantrieb bekommen einen Stellwert in Prozent. Der Aktor taktet: bei 50 % ist der Antrieb die halbe Zeit bestromt. Der Lernlauf fährt die Stufen ab und misst je Stufe den Rücklauf. Abtauung und Warmwasser zählen nicht zur Stufenzeit. Die Automatik rechnet vor, wo der Raum in einigen Stunden steht, und wählt den Stellwert, der am nächsten an Soll landet. Weit weg vom Soll ein großer Schritt, nah dran ein Prozent oder keiner. Nie unter dem Mindest-Stellwert. Ein Handeingriff pausiert sie für 4 Stunden.</div>` : ""}
+      ${r.status === "knx" || r.status === "auto" ? `<div class="foot">Ventile mit Stellantrieb bekommen einen Stellwert in Prozent. Der Aktor taktet: bei 50 % ist der Antrieb die halbe Zeit bestromt. Der Lernlauf fährt die Stufen ab und misst je Stufe den Rücklauf. Abtauung und Warmwasser zählen nicht zur Stufenzeit. Die Automatik hat eine Grundstellung je Raum, mit der er im Mittel auf Soll bleibt. Sie wird höchstens einmal am Tag um bis zu 10 % nachgeführt. Darum herum korrigiert die Automatik kurz: sie rechnet vor, wo der Raum in einigen Stunden steht, und wählt die kleinste Änderung, die ihn ans Soll bringt. Gerechnet wird in Wirkung, die Kennlinie je Antrieb macht daraus den Stellwert. Nie unter dem Mindest-Stellwert, nie unter die Sicherheitsgrenze für den Gesamtdurchfluss. Ein Handeingriff pausiert sie für 4 Stunden.</div>` : ""}
       <div class="foot">Stellung immer ab offen (Stift berührt). Bis 0 U + 292,5° sind die Ventile praktisch offen, geregelt wird ab 0 U + 315° in Schritten von 22,5°, eintragen lassen sich auch halbe Rasten. Ob ein Ventil offen, gedrosselt oder zu ist, misst die App am Rücklauf, sobald er nach dem Drehen ruhig ist. Lüften und Abtauung werden erkannt und nicht bewertet. Alles wird protokolliert.</div>`;
   }
 
@@ -552,7 +633,7 @@ class FbhBalancePanel extends HTMLElement {
     const s = this._s;
     const d = s.data;
     const ranges = [[7, "7 Tage"], [30, "30 Tage"], [90, "90 Tage"], [0, "Alles"]];
-    const color = (t) => (t === "Auffällig" || t === "Grenze" || t === "Schließpunkt" || t === "Lüften" || t === "Heizkurve" ? "var(--amb)" : t === "Empfehlung" || t === "Lernlauf" || t === "Automatik" ? "var(--acc)" : "var(--ink)");
+    const color = (t) => (t === "Auffällig" || t === "Grenze" || t === "Schließpunkt" || t === "Lüften" || t === "Heizkurve" || t === "Sicherheit" ? "var(--amb)" : t === "Empfehlung" || t === "Lernlauf" || t === "Automatik" || t === "Kennlinie" ? "var(--acc)" : "var(--ink)");
     const time = (iso) => new Date(iso).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
     return `
       <h2>Protokoll</h2>
@@ -586,6 +667,39 @@ class FbhBalancePanel extends HTMLElement {
     return `<button class="row card" data-a="set-edit" data-v="${key}"><div class="grow"><div class="fine">${label}</div><div class="val">${value}</div></div>${CHEV}</button>`;
   }
 
+  _safetyCard() {
+    const s = this._s;
+    const d = s.data;
+    const sf = d.settings.safety || {};
+    const notes = Object.entries((d.safety || {}).notes || {});
+    const total = s.totalEdit !== null ? `
+        <div class="editor"><button class="sq" data-a="total-step" data-v="-5" aria-label="5 Prozent weniger">−</button>
+          <div class="ev"><div class="big">${s.totalEdit} %</div><div class="sub">der Auslegung, nie darunter</div></div>
+          <button class="sq" data-a="total-step" data-v="5" aria-label="5 Prozent mehr">+</button></div>
+        <div class="acts"><button class="btn pri" data-a="total-save">Speichern</button><button class="btn" data-a="total-cancel">Abbrechen</button></div>`
+      : `<button class="line sub linkrow" data-a="total-edit"><span>Gesamtdurchfluss mindestens</span><span>${num(sf.min_total, 0)} % · jetzt ${num((d.safety || {}).total, 0)} % ›</span></button>`;
+    return `<div class="card"><div class="lbl">Sicherheit</div>
+      ${total}
+      <div class="sub">Geschätzter Durchfluss aller Kreise als Anteil der Auslegung aus dem Abgleich. Eigene Grenze der App, kein Herstellerwert. Gilt für Automatik, Lernlauf und Stellwerte aus der App. Öffnen geht immer.</div>
+      <div class="lbl" style="margin-top:12px">Volumenstrom der Wärmepumpe (optional)</div>
+      <input type="text" data-a="flow" value="${esc(s.flow ?? sf.flow_entity ?? "")}" placeholder="sensor.wp_volumenstrom" autocapitalize="off" autocomplete="off" spellcheck="false" aria-label="Sensor Volumenstrom">
+      <input type="text" data-a="flow-min" value="${esc(s.flowMin ?? (sf.flow_min ?? ""))}" placeholder="Grenze, gleiche Einheit wie der Sensor" inputmode="decimal" autocomplete="off" aria-label="Grenze Volumenstrom" style="margin-top:8px">
+      <button class="btn wide" data-a="flow-save">Speichern</button>
+      <div class="sub">Ist ein Sensor eingetragen und meldet er keinen Wert oder liegt unter der Grenze, drosselt die App gar nicht mehr. Die Grenze ist der Wert aus der Anleitung der Wärmepumpe.${d.safety && d.safety.flow !== null && d.safety.flow !== undefined ? " Jetzt: " + num(d.safety.flow, 0) + "." : ""}</div>
+      ${notes.length ? notes.map(([k, t]) => `<div class="sub" style="color:var(--amb)">${esc(k)}: ${esc(t)}</div>`).join("") : ""}
+      <div class="sub">Den Mindestdurchfluss der Wärmepumpe sichert die Hydraulik (Überströmventil, Puffer oder Kreise ohne Antrieb), nicht die App. Für Ausfälle von Home Assistant im Aktor den Notbetrieb einstellen.</div></div>`;
+  }
+
+  _leitCard() {
+    const d = this._s.data;
+    const e = d.curve_eval || {};
+    const cur = d.leitraum || "";
+    const chips = [["", "Erkennen"], ...d.units.map((u) => [u.key, u.name])];
+    return `<div class="card"><div class="lbl">Leitraum</div>
+      <div class="chips wrapchips">${chips.map(([k, l]) => `<button class="chip ${cur === k ? "on" : ""}" data-a="leit" data-v="${k}">${esc(l)}</button>`).join("")}</div>
+      <div class="sub">Der Raum, der am meisten braucht. Fest gewählt bleibt seine Grundstellung ganz offen, die Automatik korrigiert dort nur kurz. „Erkennen“: die App zeigt den Leitraum nur an${e.leit ? ` (jetzt ${esc((d.units.find((u) => u.key === e.leit) || {}).name || e.leit)})` : ""}. Am Leitraum bewertet sie die Heizkurve.</div></div>`;
+  }
+
   _settings() {
     const s = this._s;
     const d = s.data;
@@ -613,6 +727,9 @@ class FbhBalancePanel extends HTMLElement {
       </div>
       ${this._settingRow("learn_min", "Je Stufe mindestens (Heizbetrieb)", `${num(d.settings.learn_min, 0)} min`)}
       ${this._settingRow("learn_max", "Je Stufe höchstens", `${num(d.settings.learn_max, 0)} min`)}
+      <div class="cap">Sicherheit und Heizkurve</div>
+      ${this._safetyCard()}
+      ${this._leitCard()}
       <div class="card"><div class="lbl">Raummodell</div><div class="sub">${d.hist_hours} Stundenwerte gesammelt (bis 240). Jede volle Stunde wird das Modell je Raum neu berechnet: Vorlauf, Außentemperatur, PV und Durchfluss gegen die Raumtemperatur.</div></div>
       <div class="cap">Handventile</div>
       <div class="card">
@@ -666,7 +783,7 @@ class FbhBalancePanel extends HTMLElement {
     }
     const scrollY = root.querySelector(".scroll")?.scrollTop || 0;
     const act = root.activeElement && root.activeElement.dataset ? root.activeElement.dataset.a : "";
-    const focus = ["note", "pv", "knx", "steps"].includes(act) ? act : "";
+    const focus = ["note", "pv", "knx", "steps", "flow", "flow-min"].includes(act) ? act : "";
     root.innerHTML = `<style>${CSS}</style><div class="wrap">${header}<div class="scroll">${body}</div></div>`;
     const sc = root.querySelector(".scroll");
     if (sc) sc.scrollTop = scrollY;
@@ -739,6 +856,8 @@ button.card{text-align:left}
 .back{display:inline-flex;align-items:center;gap:6px;border:0;background:transparent;color:var(--acc);padding:0 4px;min-height:44px}
 .foot{font-size:.75rem;color:var(--mut);margin:16px 4px;line-height:1.4;letter-spacing:-.01em}
 .chips{display:flex;gap:6px;margin:8px 0}
+.wrapchips{flex-wrap:wrap}
+.wrapchips .chip{flex:1 1 30%;padding:0 10px}
 .chip{flex:1;border:1px solid var(--hair);background:var(--card);border-radius:9999px;min-height:44px;font-size:.875rem}
 .chip.on{border:2px solid var(--acc-focus);font-weight:600}
 :host(.dark) .chip.on{color:var(--ink)}

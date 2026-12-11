@@ -680,7 +680,7 @@ async def test_old_protocol_file_gets_the_new_header(hass: HomeAssistant, cfgdir
     await hass.async_block_till_done()
     lines = (folder / "protokoll.csv").read_text(encoding="utf-8").splitlines()
     head = lines[0].split(";")
-    assert head[: len(old_head)] == old_head and head[-1] == "V16_mindest" and "V16_richtung" in head and "V16_lernstufe" in head and "wp_waermeleistung" in head
+    assert head[: len(old_head)] == old_head and head[-1] == "V16_grundstellung" and "V16_mindest" in head and "V16_richtung" in head and "V16_lernstufe" in head and "wp_waermeleistung" in head
     assert lines[1] == ";".join(old_row)                               # alte Zeile unverändert
     assert all(len(ln.split(";")) == len(head) for ln in lines[2:])
     body = (await mgr.async_export(None)).decode("utf-8")
@@ -757,10 +757,10 @@ async def test_knx_valve_is_set_in_percent(hass: HomeAssistant, cfgdir, hass_ws_
     snap = (await ws.receive_json())["result"]
     v7 = next(v for v in snap["valves"] if v["id"] == 7)
     await hass.async_block_till_done()
-    assert calls == [(REG7, 50.0)]                                     # Startwert: von Hand ohne Messung = offen
-    assert "Startwert 50 %" in logs(mgr, "Einstellung")[-1]["text"]
+    assert calls == [(REG7, 35.0)]                                     # Startwert: ohne Messung, Reserve 2,0 = viel
+    assert "Startwert 35 %" in logs(mgr, "Einstellung")[-1]["text"] and "Reserve laut Heizlast viel" in logs(mgr, "Einstellung")[-1]["text"]
     v7 = next(v for v in mgr.snapshot()["valves"] if v["id"] == 7)
-    assert v7["knx"] == REG7 and v7["pct"] == 50.0 and v7["target"] is None and v7["move"] is None
+    assert v7["knx"] == REG7 and v7["pct"] == 35.0 and v7["target"] is None and v7["move"] is None
     assert v7["min_pct"] == 21 and not v7["min_own"]                  # 15 + 10 × 1,55 / 2,68
     assert next(r for r in snap["rooms"] if r["slug"] == "thea")["status"] == "knx"
     assert next(r for r in snap["rooms"] if r["slug"] == "kueche")["status"] != "knx"
@@ -770,7 +770,7 @@ async def test_knx_valve_is_set_in_percent(hass: HomeAssistant, cfgdir, hass_ws_
     assert (await ws.receive_json())["success"]
     await hass.async_block_till_done()
     assert calls[-1] == (REG7, 30.0) and mgr.pct(7) == 30
-    assert "50 → 30 %" in logs(mgr, "Stellwert")[-1]["text"]
+    assert "35 → 30 %" in logs(mgr, "Stellwert")[-1]["text"]
     await ws.send_json({"id": 5, "type": f"{DOMAIN}/set_pct", "valve": 6, "pct": 30})          # Handventil
     assert not (await ws.receive_json())["success"]
     await run(mgr, hass, dt_util.utcnow(), 10)
@@ -816,6 +816,8 @@ async def test_learning_run_steps_when_the_return_is_steady(hass: HomeAssistant,
     assert "100 % → 27,0 °C" in text and "30 % → 22,0 °C" in text and "Zurück auf 50 %" in text
     assert not logs(mgr, "Stellwert")                                               # eigene Stufen sind kein Fremdeingriff
     assert not logs(mgr, "Auffällig") and not logs(mgr, "Schließpunkt")
+    kl = logs(mgr, "Kennlinie")[-1]["text"]                   # Raum 21 °C, Rücklauf bei 30 % nur 1 K darüber
+    assert "keine Kennlinie aus dem Lernlauf" in kl and "Raumreaktion" in kl
     _, data = rows(cfgdir)
     assert {r["V7_lernstufe"] for r in data if r["typ"] == "Messung"} >= {"100", "70", "50", "30", ""}
 
@@ -944,6 +946,9 @@ async def test_automatic_brings_a_room_to_target_and_holds_it(hass: HomeAssistan
     assert mess["thea_automatik"] == "1" and mess["V7_mindest"] == "21" and mess["thea_durchfluss"] != ""
     assert all(len(r) == len(head) for r in data)
     assert any(c == (REG7, mgr.pct(7)) for c in calls[-5:])   # wird regelmäßig neu gesendet
+    st = mgr.data["auto"]["thea"]
+    assert 0.75 <= st["base"] < 1.0                           # Grundstellung folgt langsam, höchstens 0,1 je Tag
+    assert sum("Grundstellung angepasst" in e["text"] for e in auto) >= 2
 
 
 async def test_hand_change_pauses_the_automatic(hass: HomeAssistant, cfgdir, freezer):
@@ -983,7 +988,7 @@ async def test_no_decision_without_heating_and_min_pct_override(hass: HomeAssist
     t = await run(mgr, hass, t, 12 * 60, freezer=freezer)
     assert mgr.pct(13) == 40                                  # zu warm, aber nicht unter den eigenen Mindestwert
     mgr.set_min_pct(13, None)
-    assert mgr.min_pct(13) == 24
+    assert mgr.min_pct(13) == 30                              # Küche: Reserve laut Heizlast knapp (1,1)
 
 
 async def test_reject_recommendation_and_status_after_turning(hass: HomeAssistant, cfgdir, hass_ws_client):
@@ -1044,3 +1049,184 @@ async def test_humidity_of_the_flat(hass: HomeAssistant, cfgdir):
     hass.states.async_set("sensor.hmip_wandthermostat_katzenwohnzimmer_humidity", "65")
     _, mgr = await setup(hass)
     assert mgr.humidity("wohnzimmer_elw") == 50 and mgr.humidity("thea") == 65
+
+
+# ---------------------------------------------------------------- 0.5.0: Grundstellung, Zone, Kennlinie, Sicherheit, Heizkurve
+
+
+async def test_open_zone_is_judged_as_one(hass: HomeAssistant, cfgdir):
+    _, mgr = await setup(hass)
+    for slug in ("wohnzimmer", "diele_wohnzimmer"):
+        mgr.set_soll(slug, 20.0)
+        mgr.apply_room(slug)
+    set_ist(hass, "wohnzimmer", 20.5)
+    set_ist(hass, "diele_wohnzimmer", 19.5)                   # einzeln: einer zu warm, einer zu kalt
+    t = await run(mgr, hass, dt_util.utcnow(), 24 * 60 + 10)
+    assert not logs(mgr, "Empfehlung")                        # im Mittel passt die Zone
+    st = {r["slug"]: r for r in mgr.snapshot()["rooms"]}
+    assert st["wohnzimmer"]["status"] == "ok" and st["diele_wohnzimmer"]["status"] == "ok"
+    assert st["wohnzimmer"]["zone"] == "EG offen" and st["wohnzimmer"]["unit"] == "eg_offen"
+    assert "Zone EG offen" in logs(mgr, "Messphase")[-1]["text"] and logs(mgr, "Messphase")[-1]["raum"] == "EG offen"
+    set_ist(hass, "wohnzimmer", 21.0)
+    set_ist(hass, "diele_wohnzimmer", 19.8)                   # Mittel 0,4 K zu warm
+    await run(mgr, hass, t, 24 * 60 + 10)
+    reco = logs(mgr, "Empfehlung")
+    assert len(reco) == 1 and "Mittel der Zone" in reco[0]["text"] and mgr.target(14) == 315
+    st = {r["slug"]: r["status"] for r in mgr.snapshot()["rooms"]}
+    assert st["wohnzimmer"] == "adjust" and st["diele_wohnzimmer"] == "measuring"
+
+
+async def test_base_position_and_trend_waiting(hass: HomeAssistant, cfgdir, freezer):
+    _, mgr = await setup(hass)
+    calls = knx_backend(hass, {REG7: 50.0})
+    await attach(mgr, hass, 7, REG7, 50.0)
+    mgr.set_soll("thea", 20.0)
+    mgr.set_auto("thea", True)
+    st = mgr.data["auto"]["thea"]
+    assert st["base"] == 1.0 and "Grundstellung V7 50 %" in logs(mgr, "Automatik")[-1]["text"]
+    set_ist(hass, "thea", 21.0)                               # zu warm, kein Modell: Trend-Modus
+    t = await run(mgr, hass, dt_util.utcnow(), 30, freezer=freezer)
+    first = mgr.pct(7)
+    assert first < 50 and "Korrektur" in logs(mgr, "Automatik")[-1]["text"]
+    t = await run(mgr, hass, t, 150, freezer=freezer)
+    assert mgr.pct(7) == first                                # derselbe Richtung erst nach 180 min
+    assert "frühestens nach 180 min" in st["why"]
+    t = await run(mgr, hass, t, 60, freezer=freezer)
+    assert mgr.pct(7) < first
+    for _ in range(30):                                       # 30 h zu warm: Korrektur stößt an die Spanne
+        t = await run(mgr, hass, t, 60, freezer=freezer)
+    assert st["base"] < 1.0 and "Grundstellung angepasst" in " ".join(e["text"] for e in logs(mgr, "Automatik"))
+    assert abs(st["base"] - 0.9) < 1e-6                       # höchstens 0,1 je Tag
+    assert mgr.pct(7) >= mgr.min_pct(7)
+    snap = next(r for r in mgr.snapshot()["rooms"] if r["slug"] == "thea")
+    assert snap["auto"]["base_txt"].startswith("V7") and snap["reserve_class"] == "viel"
+    v7 = next(v for v in mgr.snapshot()["valves"] if v["id"] == 7)
+    assert v7["base_pct"] == 46 and v7["vcurve"]["active"]["src"] == "Annahme"
+    assert calls
+
+
+async def test_safety_limits_throttling(hass: HomeAssistant, cfgdir):
+    _, mgr = await setup(hass)
+    knx_backend(hass, {REG7: 50.0})
+    await attach(mgr, hass, 7, REG7, 50.0)
+    mgr.set_safety({"min_total": 95})
+    mgr.set_pct(7, 20)
+    await hass.async_block_till_done()
+    assert 20 < mgr.pct(7) < 50 and "Gesamtdurchfluss" in logs(mgr, "Sicherheit")[-1]["text"]
+    assert mgr.total_share() >= 0.95 - 1e-6
+    mgr.set_safety({"min_total": 50, "flow_entity": "sensor.wp_volumenstrom", "flow_min": 600})
+    with pytest.raises(ValueError):
+        mgr.set_pct(7, 15)                                    # Volumenstrom unbekannt: nicht weiter drosseln
+    hass.states.async_set("sensor.wp_volumenstrom", "900")
+    mgr.set_pct(7, 15)
+    await hass.async_block_till_done()
+    assert mgr.pct(7) == 15
+    mgr.set_pct(7, 80)                                        # öffnen geht immer
+    await hass.async_block_till_done()
+    assert mgr.pct(7) == 80
+    with pytest.raises(ValueError):
+        mgr.set_safety({"flow_entity": "kein sensor"})
+
+
+async def test_curve_proposal_manual_accept_and_reset(hass: HomeAssistant, cfgdir):
+    from custom_components.fbh_smart_balance.control import Curve
+
+    _, mgr = await setup(hass)
+    knx_backend(hass, {REG7: 50.0})
+    await attach(mgr, hass, 7, REG7, 50.0)
+    with pytest.raises(ValueError):
+        mgr.set_curve(7, "accept")                            # noch kein Vorschlag
+    mgr.data["vcurve"]["7"] = {"cand": Curve(0, 20, 0.3, "Lernlauf", 0.05).as_dict()}
+    view = next(v for v in mgr.snapshot()["valves"] if v["id"] == 7)["vcurve"]
+    assert view["cand_text"].startswith("Wirkung ab 0 %, voll ab 20 %")
+    mgr.set_curve(7, "accept")
+    assert mgr.vcurve(7).p1 == 20 and "übernommen" in logs(mgr, "Kennlinie")[-1]["text"]
+    mgr.set_curve(7, "reset")
+    assert mgr.vcurve(7).p1 == 50 and "Annahme" in logs(mgr, "Kennlinie")[-1]["text"]
+    await hass.async_block_till_done()
+    head, data = rows(cfgdir)
+    assert data[-1]["V7_kennlinie"] == "5/50/1,00" and all(len(r) == len(head) for r in data)
+
+
+async def test_curve_learned_from_the_room(hass: HomeAssistant, cfgdir):
+    """The room follows a curve that is full from 25 %: the daily check finds it and takes it over."""
+    from custom_components.fbh_smart_balance.control import Curve
+
+    _, mgr = await setup(hass)
+    knx_backend(hass, {REG7: 50.0})
+    await attach(mgr, hass, 7, REG7, 50.0)
+    true = Curve(0, 25, 0.5)
+    seq = [15, 50, 20, 80, 10, 30, 18, 60]
+    rows_, t_room, us = [], 20.0, []
+    for k in range(160):
+        p = seq[(k // 5) % len(seq)]
+        us.append(true.u(p))
+        rows_.append({"t": 1000 + k, "heat": 1.0, "vl": 33.0, "out": 5.0 + (k % 7) * 0.5, "pv": 0.0,
+                      "T": {"thea": round(t_room, 3)}, "u": {}, "p": {"7": float(p)}, "f": {}})
+        lag = us[k - 1] if k >= 1 else us[0]
+        t_room = t_room + 0.06 * lag * (33.0 - t_room) - 0.03 * (t_room - (5.0 + (k % 7) * 0.5))
+    mgr.data["hist"] = rows_
+    mgr._fit_models()
+    await mgr._curve_job()
+    c = mgr.vcurve(7)
+    assert c.src == "Raumreaktion" and c.p1 <= 30
+    assert "Raumreaktion übernommen" in logs(mgr, "Kennlinie")[-1]["text"]
+
+
+async def test_heating_curve_judged_by_the_leitraum(hass: HomeAssistant, cfgdir):
+    _, mgr = await setup(hass)
+    for slug in ("thea", "kueche", "buero_fia"):
+        mgr.set_soll(slug, 20.0)
+    rows_ = []
+    for k in range(24):
+        rows_.append({"t": 2000 + k, "heat": 1.0, "vl": 31.0, "out": 5.0, "pv": 0.0,
+                      "T": {"thea": 20.0, "kueche": 20.1, "buero_fia": 20.0},
+                      "u": {"thea": 0.5, "kueche": 0.6, "buero_fia": 0.4}})
+    mgr.data["hist"] = rows_
+    mgr._eval_curve(dt_util.utcnow())
+    ev = mgr.snapshot()["curve_eval"]
+    assert ev["verdict"] == "hoch" and ev["leit"] == "kueche" and ev["dvl"] >= 0.5
+    assert "senken" in logs(mgr, "Heizkurve")[-1]["text"]
+    n = len(logs(mgr, "Heizkurve"))
+    mgr._eval_curve(dt_util.utcnow())
+    assert len(logs(mgr, "Heizkurve")) == n                   # gleiche Bewertung: kein neuer Eintrag
+    mgr.set_leitraum("thea")
+    assert mgr.settings["leitraum"] == "thea"
+    with pytest.raises(ValueError):
+        mgr.set_leitraum("wohnzimmer")                        # Teil der Zone: die Zone heißt eg_offen
+    mgr.set_leitraum("eg_offen")
+
+
+async def test_update_from_041_keeps_the_automatic(hass: HomeAssistant, cfgdir, hass_storage):
+    hass_storage[f"{DOMAIN}_v2"] = {
+        "version": 1, "minor_version": 1, "key": f"{DOMAIN}_v2",
+        "data": {
+            "version": "0.4.1", "target_init": True,
+            "settings": {"travel_deg": 630.0, "q_open": 2.3, "tolerance": 0.3, "phase_hours": 24.0,
+                         "phase_heating_hours": 12.0, "excluded": [8, 12], "foreign": [], "keep_flow": True,
+                         "pv_entity": "sensor.gesamt_pv_erzeugniss", "knx": {"7": REG7, "13": REG13}, "min_pct": {},
+                         "learn_steps": [40, 35, 30, 25, 20, 15], "learn_min": 60, "learn_max": 120},
+            "valves": {str(v): 0.0 for v in VALVES}, "target": {str(v): 0.0 for v in VALVES},
+            "soll": {r["slug"]: None for r in ROOMS} | {"thea": 20.0, "kueche": 21.0},
+            "auto": {"thea": {"on": True, "since": "2026-12-11T05:00:00+00:00"},
+                     "kueche": {"on": True, "since": "2026-12-11T05:00:00+00:00"}},
+            "knx_set": {"7": 21.0, "13": 30.0}, "knx_last": {"7": 21.0, "13": 30.0},
+            "curve": {"7": {"t": "2026-12-11T05:00:00+00:00", "done": True, "steps": [
+                {"pct": 40, "rl": 23.1, "sp": 7.9, "ist": 20.25}, {"pct": 35, "rl": 22.8, "sp": 8.4, "ist": 20.25},
+                {"pct": 30, "rl": 22.7, "sp": 8.7, "ist": 20.25}, {"pct": 25, "rl": 22.7, "sp": 8.8, "ist": 20.25},
+                {"pct": 20, "rl": 22.4, "sp": 9.3, "ist": 20.25}, {"pct": 15, "rl": 22.2, "sp": 9.7, "ist": 20.25}]}},
+            "learn": {}, "hist": [], "models": {},
+        },
+    }
+    knx_backend(hass, {REG7: 21.0, REG13: 30.0})
+    _, mgr = await setup(hass)
+    assert mgr.settings["safety"]["min_total"] == 50 and mgr.settings["leitraum"] == ""
+    assert mgr.settings["learn_steps"] == [40, 35, 30, 25, 20, 15]
+    text = logs(mgr, "System")[0]["text"]
+    assert f"Version {VERSION}" in text and "V13 30 %" in text
+    assert mgr.auto_on("thea") and mgr.min_pct(13) == 30 and mgr.min_pct(7) == 21
+    cand = mgr.data["vcurve"]["7"]["cand"]                    # Vorschlag aus dem Lernlauf der Nacht, 40 % als Vergleich
+    assert cand and cand["src"] == "Lernlauf" and "40 %" in cand["note"] and mgr.vcurve(7).src == "Annahme"
+    await run(mgr, hass, dt_util.utcnow(), 20)
+    st = mgr.data["auto"]["thea"]
+    assert st["base"] is not None and st["acc"][1] >= 1       # Grundstellung aus dem jetzigen Stellwert

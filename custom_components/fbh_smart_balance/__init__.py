@@ -53,7 +53,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.http.register_view(ExportView())
         for handler in (ws_state, ws_set_valve, ws_apply_room, ws_evaluate_room, ws_set_soll, ws_set_excluded,
                         ws_set_foreign, ws_set_pause, ws_set_settings, ws_note, ws_reset_learning,
-                        ws_set_knx, ws_set_pct, ws_learn, ws_set_auto, ws_set_min, ws_reject):
+                        ws_set_knx, ws_set_pct, ws_learn, ws_set_auto, ws_set_min, ws_reject, ws_set_curve,
+                        ws_set_safety, ws_set_leitraum):
             websocket_api.async_register_command(hass, handler)
         domain_data["static"] = True
 
@@ -247,3 +248,24 @@ def ws_set_min(hass, connection, msg) -> None:
 @callback
 def ws_reject(hass, connection, msg) -> None:
     _run(hass, connection, msg, lambda m: m.reject(msg["room"]))
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): f"{DOMAIN}/set_curve", vol.Required("valve"): int,
+     vol.Required("action"): vol.In(["accept", "reset"])}
+)
+@callback
+def ws_set_curve(hass, connection, msg) -> None:
+    _run(hass, connection, msg, lambda m: m.set_curve(msg["valve"], msg["action"]))
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/set_safety", vol.Required("safety"): dict})
+@callback
+def ws_set_safety(hass, connection, msg) -> None:
+    _run(hass, connection, msg, lambda m: m.set_safety(msg["safety"]))
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/set_leitraum", vol.Optional("unit", default=""): str})
+@callback
+def ws_set_leitraum(hass, connection, msg) -> None:
+    _run(hass, connection, msg, lambda m: m.set_leitraum(msg["unit"]))

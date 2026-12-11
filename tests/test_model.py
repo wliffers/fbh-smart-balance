@@ -71,12 +71,68 @@ def test_min_pct_follows_the_hydraulic_calculation():
 
 
 def test_start_values_and_flow_shares():
-    assert ctl.start_pct(None, 21) == 50 and ctl.start_pct("offen", 21) == 50
+    assert ctl.start_pct(None, 21) == 50 and ctl.start_pct("offen", 21) == 50       # Reserve unbekannt
+    assert ctl.start_pct(None, 21, 2.0) == 35 and ctl.start_pct(None, 30, 1.1) == 60  # viel / knapp
     assert ctl.start_pct("gedrosselt", 21) == 35 and ctl.start_pct("zu", 21) == 21
     assert ctl.pct_to_u(100) == 1 and ctl.pct_to_u(50) == 1 and ctl.pct_to_u(0) == 0
     assert 0.2 < ctl.pct_to_u(15) < 0.25 and ctl.pct_to_u(40) > ctl.pct_to_u(30)
     assert ctl.hand_flow(180, None, 292.5, 360) == 1 and ctl.hand_flow(400, None, 292.5, 360) == 0.02
     assert ctl.hand_flow(315, 0.6, 292.5, 360) == 0.4
+
+
+def test_min_pct_with_reserve():
+    assert ctl.min_pct(2.44, 2.68, 1.1) == 30          # Küche: knapp, nie unter 30 %
+    assert ctl.min_pct(1.55, 2.68, 2.0) == 21          # Thea: viel Reserve, Wert aus dem Abgleich
+    assert ctl.reserve_class(None) == "unbekannt" and ctl.reserve_class(1.4) == "mittel"
+
+
+def test_curve_and_inverse():
+    c = ctl.Curve(10, 40, 2.0)
+    assert c.u(5) == ctl.U_FLOOR and c.u(40) == 1 and c.u(100) == 1 and c.u(0) == 0
+    assert abs(c.u(25) - 0.25) < 1e-9
+    for u in (0.1, 0.25, 0.5, 0.9):
+        assert abs(c.u(c.pct(u)) - u) < 1e-9
+    assert ctl.Curve.from_dict(c.as_dict()).g == 2.0 and ctl.Curve.from_dict(None).p1 == 50
+    assert c.label() == "10/40/2,00"
+
+
+def test_plan_keeps_plateau_and_minimum():
+    curves = {7: ctl.Curve(5, 50, 1.0), 13: ctl.Curve(10, 30, 1.0)}
+    p = ctl.plan_pcts(0.5, curves, {7: 21, 13: 30}, {7: 40, 13: 40})
+    assert p == {7: 28.0, 13: 30.0}                     # gleiche Wirkung, unterschiedliche Stellwerte; V13 am Minimum
+    p = ctl.plan_pcts(1.0, curves, {7: 21, 13: 30}, {7: 80, 13: 35})
+    assert p == {7: 80.0, 13: 35.0}                     # im Plateau: nicht bewegen
+    p = ctl.plan_pcts(1.0, curves, {7: 21, 13: 30}, {7: 30, 13: 20})
+    assert p == {7: 50.0, 13: 30.0}
+
+
+V7_NIGHT = [  # Lernlauf 10./11.12.2026, Thea hielt 20,2–20,3 °C
+    {"pct": 100, "rl": 23.3, "sp": 7.7, "ist": 20.25}, {"pct": 40, "rl": 23.1, "sp": 7.9, "ist": 20.25},
+    {"pct": 35, "rl": 22.8, "sp": 8.4, "ist": 20.25}, {"pct": 30, "rl": 22.7, "sp": 8.7, "ist": 20.25},
+    {"pct": 25, "rl": 22.7, "sp": 8.8, "ist": 20.25}, {"pct": 20, "rl": 22.4, "sp": 9.3, "ist": 20.25},
+    {"pct": 15, "rl": 22.2, "sp": 9.7, "ist": 20.25},
+]
+V13_NIGHT = [  # Küche: Rücklauf liegt praktisch auf Raumtemperatur
+    {"pct": 100, "rl": 21.6, "sp": 9.4, "ist": 21.1}, {"pct": 40, "rl": 21.6, "sp": 9.4, "ist": 21.1},
+    {"pct": 30, "rl": 21.6, "sp": 9.8, "ist": 21.0}, {"pct": 20, "rl": 21.3, "sp": 10.4, "ist": 20.9},
+    {"pct": 15, "rl": 21.0, "sp": 10.9, "ist": 20.9},
+]
+
+
+def test_curve_from_the_learning_run():
+    c, why, pts = ctl.curve_from_return(V7_NIGHT)
+    assert c is not None and why == "" and c.src == "Lernlauf" and c.rmse <= ctl.CURVE_MAX_RMSE
+    q = dict(pts)
+    assert q[100] == 1 and 0.85 < q[15] < 0.92 and q[40] > q[20]   # Wirkung fällt nur langsam
+    assert c.u(15) > 0.8 and c.u(100) == 1
+    c, why, _ = ctl.curve_from_return(V13_NIGHT)
+    assert c is None and "Raumreaktion" in why                        # Spreizung sagt hier nichts
+    c, why, _ = ctl.curve_from_return(V7_NIGHT[:3])
+    assert c is None and "mindestens 4" in why
+    bad = [dict(r) for r in V7_NIGHT]
+    bad[-1]["rl"], bad[-1]["sp"] = 24.5, 5.5                          # bei 15 % angeblich mehr als bei 20 %
+    c, why, _ = ctl.curve_from_return(bad)
+    assert c is None and "widersprüchlich" in why
 
 
 def synth(a=0.06, b=0.03, c=0.2, d=0.0, tau=2, hours=120, seed=3):
@@ -103,26 +159,71 @@ def test_fit_finds_dead_time_and_gains():
     assert ctl.fit(synth(hours=10), "x") is None                      # zu wenig Stunden
 
 
+def _eff(u):
+    return u
+
+
 def test_choose_heads_for_the_target_with_small_or_no_steps():
     m = ctl.Model(a=0.06, b=0.03, c=0.0, d=0.0, tau=1, r2=0.9, rmse=0.02, n=100)
-    # Gleichgewicht bei 20 °C mit VL 35, außen 5: u = 0,5 → 27,5 %
-    to_u = ctl.pct_to_u
-    p, f, keep = ctl.choose(m, 20.0, 20.0, [0.5], 27.5, 21, 35, 5, 0, to_u)
-    assert p == 27.5 and abs(f - 20) < 0.05                           # am Ziel: nichts tun
-    p, f, keep = ctl.choose(m, 20.0, 19.4, [0.5], 27.5, 21, 35, 5, 0, to_u)
-    assert p > 27.5 and abs(f - 20) < abs(keep - 20)                  # zu kalt: auf
-    p2, _, _ = ctl.choose(m, 20.0, 19.9, [0.5], 27.5, 21, 35, 5, 0, to_u)
-    assert 27.5 < p2 < p                                              # kleine Abweichung, kleiner Schritt
-    p, _, _ = ctl.choose(m, 20.0, 21.0, [0.5], 27.5, 21, 35, 5, 0, to_u)
-    assert p == 21                                                    # zu warm: höchstens bis zum Mindestwert
-    p, _, _ = ctl.choose(m, 20.0, 15.0, [0.2], 30, 21, 35, 5, 0, to_u)
-    assert p <= 30 + ctl.MAX_STEP
+    # Gleichgewicht bei 20 °C mit VL 35, außen 5: u = 0,5
+    u, f, keep = ctl.choose(m, 20.0, 20.0, [0.5], 0.5, 0.5, _eff, 35, 5, 0, 0.15, 0.5)
+    assert u == 0.5 and abs(f - 20) < 0.05                            # am Ziel: nichts tun
+    u, f, keep = ctl.choose(m, 20.0, 19.4, [0.5], 0.5, 0.5, _eff, 35, 5, 0, 0.15, 0.5)
+    assert u > 0.5 and abs(f - 20) < abs(keep - 20) and u <= 0.65 + 1e-9   # zu kalt: auf, höchstens ein Schritt
+    u2, _, _ = ctl.choose(m, 20.0, 19.9, [0.5], 0.5, 0.5, _eff, 35, 5, 0, 0.15, 0.5)
+    assert 0.5 < u2 < u                                               # kleine Abweichung, kleiner Schritt
+    u, _, _ = ctl.choose(m, 20.0, 21.0, [0.5], 0.5, 0.5, _eff, 35, 5, 0, 0.5, 0.2)
+    assert abs(u - 0.3) < 1e-9                                        # zu warm: höchstens bis Grundstellung − Korrektur
+    floor = lambda x: max(x, 0.4)                                     # noqa: E731 - Mindest-Stellwert
+    u, f, keep = ctl.choose(m, 20.0, 21.0, [0.5], 0.5, 0.5, floor, 35, 5, 0, 0.5, 0.5)
+    assert u >= 0.4 - 1e-9                                            # unter dem Minimum bringt nichts
+
+
+def test_base_pulls_corrections_back():
+    m = ctl.Model(a=0.06, b=0.03, c=0.0, d=0.0, tau=1, r2=0.9, rmse=0.02, n=100)
+    far, _, _ = ctl.choose(m, 20.0, 19.5, [0.5], 0.5, 0.5, _eff, 35, 5, 0, 0.15, 0.5)
+    near, _, _ = ctl.choose(m, 20.0, 19.5, [0.5], 0.5, 0.3, _eff, 35, 5, 0, 0.15, 0.5)
+    assert near < far                                                 # Grundstellung tiefer: Korrektur nach oben kleiner
 
 
 def test_fallback_steps_proportional():
-    p, e = ctl.fallback(20.0, 20.05, 0.0, 30, 21)
-    assert p == 30 and abs(e - 0.05) < 1e-9
-    p, e = ctl.fallback(20.0, 20.3, 0.1, 30, 21)                      # zu warm und steigt
-    assert p == 22 and abs(e - 0.5) < 1e-9                         # 15 %/K × 0,5 K = 7,5 → 8 %
-    p, _ = ctl.fallback(20.0, 19.9, 0.0, 30, 21)
-    assert p == 31 or p == 32
+    u, e = ctl.fallback(20.0, 20.05, 0.0, 0.5, 0.5, 0.15, 0.5)
+    assert u == 0.5 and abs(e - 0.05) < 1e-9
+    u, e = ctl.fallback(20.0, 20.3, 0.1, 0.5, 0.5, 0.15, 0.5)        # zu warm und steigt
+    assert abs(u - 0.35) < 1e-9 and abs(e - 0.5) < 1e-9               # 0,33 × 0,5 K = 0,165, begrenzt auf 0,15
+    u, _ = ctl.fallback(20.0, 19.9, 0.0, 0.5, 0.5, 0.15, 0.5)
+    assert 0.5 < u < 0.6
+    u, _ = ctl.fallback(20.0, 19.0, 0.0, 0.9, 0.5, 0.15, 0.3)
+    assert u == 0.9                                                   # schon über Grundstellung + Korrektur: kein weiterer Schritt
+
+
+def test_safety_limits_throttling():
+    from custom_components.fbh_smart_balance import safety as sf
+
+    c = ctl.Curve()
+    others = [(1.0, 0.4), (1.0, 0.4)]
+    p, why = sf.limit_throttle(20, 50, 1.0, c, others, 50)
+    assert p == 37 and why                                            # Gesamt bliebe sonst unter 50 %
+    assert sf.limit_throttle(20, 50, 1.0, c, [(1.0, 0.2), (1.0, 0.2)], 50)[0] == 50   # schon an der Grenze
+    assert sf.share(others + [(1.0, c.u(p))]) >= 0.5 - 1e-9
+    assert sf.limit_throttle(80, 50, 1.0, c, others, 50) == (80, "")  # öffnen geht immer
+    assert sf.limit_throttle(20, 50, 1.0, c, [(5.0, 1.0)], 50) == (20, "")
+    assert sf.flow_block(True, None, 10) and sf.flow_block(True, 5, 10) and not sf.flow_block(True, 12, 10)
+    assert not sf.flow_block(False, None, None)
+
+
+def test_heating_verdict():
+    D = ctl.UnitDay
+    v = ctl.heating_verdict([D("a", "A", 0.0, 0.5, 20, 20), D("b", "B", 0.1, 0.6, 20, 20), D("c", "C", 0.2, 0.4, 20, 20)],
+                            31, 5, 0.3)
+    assert v.verdict == "hoch" and v.leit == "b" and 0.5 <= v.dvl <= 3 and "senken" in v.text
+    v = ctl.heating_verdict([D("a", "A", -0.6, 1.0, 19.4, 20), D("b", "B", 0.0, 0.7, 20, 20), D("c", "C", 0.1, 0.5, 20, 20)],
+                            31, 5, 0.3)
+    assert v.verdict == "tief" and v.leit == "a" and "anheben" in v.text
+    v = ctl.heating_verdict([D("a", "A", 0.0, 1.0, 20, 20), D("b", "B", 0.2, 0.7, 20, 20), D("c", "C", 0.1, 0.5, 20, 20)],
+                            31, 5, 0.3)
+    assert v.verdict == "passt" and v.leit == "a"
+    v = ctl.heating_verdict([D("a", "A", 0.6, 1.0, 20.6, 20), D("b", "B", 0.5, 1.0, 20.5, 20), D("c", "C", 0.4, 0.9, 20.4, 20)],
+                            31, 5, 0.3)
+    assert v.verdict == "hoch" and "zu warm" in v.text               # selbst der offene Leitraum zu warm
+    assert ctl.heating_verdict([D("a", "A", 0, 1, 20, 20)], 31, 5, 0.3).verdict == ""

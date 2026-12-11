@@ -1,51 +1,227 @@
-"""Room model and percent controller for valves with actuators (pure functions, no Home Assistant)."""
+"""Room model, valve curves and the controller for valves with actuators (pure functions, no Home Assistant)."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
-from typing import Any
+from typing import Any, Callable, Iterable
 
 MIN_PCT_FLOOR = 15.0        # darunter öffnet ein thermischer Antrieb bei 10 min PWM kaum noch
 MIN_PCT_SPAN = 10.0         # Kreise mit viel Bedarf laut Abgleich bekommen bis zu 15 + 10 %
 MIN_PCT_UNKNOWN = 20.0      # kein Wert im Abgleich
+MIN_PCT_TIGHT = 30.0        # Räume mit knapper Reserve laut Heizlast: nie darunter
 MODEL_MIN_HOURS = 24        # so viele brauchbare Stunden braucht ein Modell
 MODEL_MIN_R2 = 0.25         # darunter erklärt das Modell zu wenig
 TAU_MAX = 6                 # Totzeit des Estrichs: 0 bis 6 h werden probiert
 HORIZON_EXTRA = 3           # so viele Stunden nach der Totzeit wird vorausgerechnet
-CHANGE_COST = 0.0004        # K² je (Prozent)²: 10 % Änderung kosten so viel wie 0,2 K Abweichung
-MAX_STEP = 25               # Prozent je Entscheidung höchstens
 DEADBAND_K = 0.05           # so nah an Soll ändert die Prognose-Regelung nichts
-FALLBACK_GAIN = 15.0        # % je K, solange kein Modell da ist
+CHANGE_COST_U = 0.8         # K² je (Wirkung)²: 0,1 Wirkung Änderung kosten so viel wie 0,09 K Abweichung
+BASE_COST_U = 0.3           # Zug zurück zur Grundstellung: Korrekturen bleiben klein
+U_GRID = 0.01               # Auflösung der Wirkung bei der Suche
+FALLBACK_GAIN_U = 0.33      # Wirkung je K, solange kein Modell da ist (entspricht 15 %/K)
 FALLBACK_LOOK_H = 2.0       # Trend so viele Stunden vorausgedacht
 FALLBACK_MIN_K = 0.1        # kleinste Abweichung, auf die ohne Modell reagiert wird
-FALLBACK_MAX_STEP = 15
+U_FLOOR = 0.02              # ein Kreis mit Stellwert > 0 gilt nie als ganz zu
+RL_ROOM_MIN_K = 1.5         # Rücklauf so nah an Raumtemperatur: Spreizung sagt nichts mehr über den Durchfluss
+CURVE_MAX_RMSE = 0.08       # Kennlinie aus dem Lernlauf nur bei so guter Anpassung
+
+# Reserve laut Heizlast (Normleistung der Fußbodenheizung / Raumheizlast)
+RESERVE_TIGHT = 1.25
+RESERVE_HIGH = 1.8
 
 
-def min_pct(q: float | None, q_max: float) -> float:
-    """Lowest percent for a valve: never below, so that water keeps flowing (from the hydraulic calculation)."""
+def _de(x: float, d: int = 1, sign: bool = False) -> str:
+    """Number with German decimal comma."""
+    return (f"{x:+.{d}f}" if sign else f"{x:.{d}f}").replace(".", ",")
+
+
+def reserve_class(r: float | None) -> str:
+    """knapp / mittel / viel / unbekannt."""
+    if r is None:
+        return "unbekannt"
+    if r < RESERVE_TIGHT:
+        return "knapp"
+    if r < RESERVE_HIGH:
+        return "mittel"
+    return "viel"
+
+
+# Schrittweite und Korrekturspanne je Reserve: knappe Räume langsam und eng, viel Reserve schneller
+LIMITS: dict[str, dict[str, float]] = {
+    "knapp": {"max_du": 0.08, "corr": 0.25, "start": 60.0},
+    "mittel": {"max_du": 0.12, "corr": 0.35, "start": 45.0},
+    "viel": {"max_du": 0.15, "corr": 0.5, "start": 35.0},
+    "unbekannt": {"max_du": 0.12, "corr": 0.35, "start": 50.0},
+}
+
+
+def min_pct(q: float | None, q_max: float, reserve: float | None = None) -> float:
+    """Lowest percent for a valve: never below, so that water keeps flowing (hydraulic calculation + reserve)."""
     if q is None or q_max <= 0:
-        return MIN_PCT_UNKNOWN
-    return round(MIN_PCT_FLOOR + MIN_PCT_SPAN * min(q / q_max, 1.0))
+        base = MIN_PCT_UNKNOWN
+    else:
+        base = round(MIN_PCT_FLOOR + MIN_PCT_SPAN * min(q / q_max, 1.0))
+    if reserve_class(reserve) == "knapp":
+        base = max(base, MIN_PCT_TIGHT)
+    return base
 
 
 def hand_flow(pos: float, f: float | None, open_max: float, close_at: float) -> float:
     """Share of full flow of a hand valve: from the measured throttle if known, else from the position."""
     if f is not None:
-        return min(max(1.0 - f, 0.02), 1.0)
+        return min(max(1.0 - f, U_FLOOR), 1.0)
     if pos <= open_max:
         return 1.0
     if pos >= close_at:
-        return 0.02
+        return U_FLOOR
     return 0.5
 
 
-def start_pct(state: str | None, lo: float) -> float:
-    """Percent to begin with when a hand valve gets an actuator: open stays open, throttled starts low."""
+def start_pct(state: str | None, lo: float, reserve: float | None = None) -> float:
+    """Percent to begin with when a hand valve gets an actuator.
+
+    Open by hand (or not measured): start from the reserve of the room, a room with a lot of floor
+    for its heat load starts lower. Throttled starts low, closed at the minimum.
+    """
     if state == "zu":
         return lo
     if state == "gedrosselt":
         return max(lo, 35.0)
-    return 50.0
+    return max(lo, LIMITS[reserve_class(reserve)]["start"])
+
+
+# --------------------------------------------------------------------------- valve curve
+
+
+@dataclass
+class Curve:
+    """Percent -> relative effect of one valve with actuator: 0 below p0, 1 from p1, ((p−p0)/(p1−p0))^g between.
+
+    Three numbers are enough: the thermal drive with 10 min PWM averages the steep closing range of the
+    valve out (learning run 10./11.12.2026: no knee, gradual from about 40 % down).
+    """
+
+    p0: float = 5.0
+    p1: float = 50.0
+    g: float = 1.0
+    src: str = "Annahme"
+    rmse: float | None = None
+    t: str | None = None
+    note: str = ""
+
+    def u(self, pct: float | None) -> float:
+        if pct is None:
+            return 0.0
+        if pct <= 0:
+            return 0.0
+        if pct >= self.p1:
+            return 1.0
+        if pct <= self.p0:
+            return U_FLOOR
+        x = (pct - self.p0) / (self.p1 - self.p0)
+        return max(U_FLOOR, min(1.0, x ** self.g))
+
+    def pct(self, u: float) -> float:
+        """Smallest percent that gives at least the effect u (not rounded)."""
+        if u >= 1.0:
+            return self.p1
+        if u <= U_FLOOR:
+            return self.p0
+        return self.p0 + (self.p1 - self.p0) * u ** (1.0 / self.g)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"p0": round(self.p0, 1), "p1": round(self.p1, 1), "g": round(self.g, 2), "src": self.src,
+                "rmse": None if self.rmse is None else round(self.rmse, 3), "t": self.t, "note": self.note}
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any] | None) -> "Curve":
+        if not d:
+            return cls()
+        return cls(float(d.get("p0", 5.0)), float(d.get("p1", 50.0)), float(d.get("g", 1.0)),
+                   d.get("src") or "Annahme", d.get("rmse"), d.get("t"), d.get("note") or "")
+
+    def label(self) -> str:
+        return f"{self.p0:.0f}/{self.p1:.0f}/{self.g:.2f}".replace(".", ",")
+
+
+DEFAULT_CURVE = Curve()
+
+
+def pct_to_u(pct: float, curve: Curve | None = None) -> float:
+    """Share of full flow for a percent value (default curve until one is learned)."""
+    return (curve or DEFAULT_CURVE).u(pct)
+
+
+def _grid_fit(points: list[tuple[float, float]], p0s: Iterable[float], p1s: Iterable[float],
+              gs: Iterable[float]) -> tuple[Curve, float] | None:
+    best: tuple[Curve, float] | None = None
+    p1s = list(p1s)
+    gs = list(gs)
+    for p0 in p0s:
+        for p1 in p1s:
+            if p1 < p0 + 5:
+                continue
+            for g in gs:
+                c = Curve(p0, p1, g)
+                err = math.sqrt(sum((c.u(p) - q) ** 2 for p, q in points) / len(points))
+                if best is None or err < best[1] - 1e-9:
+                    best = (c, err)
+    return best
+
+
+def curve_from_return(steps: list[dict[str, Any]]) -> tuple[Curve | None, str, list[tuple[float, float]]]:
+    """Curve from a learning run: relative heat output per stage, from return, spread and room temperature.
+
+    A floor loop cools the water exponentially towards the room: RL − T = (VL − T)·exp(−k/ṁ). So the relative
+    flow is ln θ_ref / ln θ with θ = (VL − T)/(RL − T), and the relative output is that times the spread ratio.
+    This is an estimate: there is no flow meter per circuit. Returns (curve or None, why, points).
+    """
+    pts = []
+    for r in steps:
+        pct, rl, sp, ist = r.get("pct"), r.get("rl"), r.get("sp"), r.get("ist")
+        if None in (pct, rl, sp, ist):
+            continue
+        pts.append((float(pct), rl + sp, rl, ist, sp))
+    if len(pts) < 4:
+        return None, "zu wenige auswertbare Stufen (mindestens 4)", []
+    ref = max(pts, key=lambda p: p[0])
+    if ref[0] < 40:
+        return None, "keine offene Vergleichsstufe (mindestens 40 %)", []
+    gap = min(p[2] - p[3] for p in pts)
+    if gap < RL_ROOM_MIN_K:
+        return None, (f"Rücklauf liegt nur {_de(gap)} K über der Raumtemperatur: der Kreis gibt schon alles ab, die "
+                      f"Spreizung sagt nichts über den Durchfluss. Kennlinie kommt aus der Raumreaktion."), []
+    th_ref = (ref[1] - ref[3]) / (ref[2] - ref[3])
+    if th_ref <= 1.05:
+        return None, "Rücklauf kaum unter dem Vorlauf: keine Aussage", []
+    out = []
+    for pct, vl, rl, ist, sp in pts:
+        th = (vl - ist) / (rl - ist)
+        if th <= 1.05 or sp <= 0 or ref[4] <= 0:
+            continue
+        q = (math.log(th_ref) / math.log(th)) * sp / ref[4]
+        out.append((pct, min(q, 1.2)))
+    out.sort()
+    for (p_lo, q_lo), (p_hi, q_hi) in zip(out, out[1:]):
+        if q_lo > q_hi + 0.15:
+            return None, f"widersprüchlich: bei {p_lo:.0f} % mehr Wirkung als bei {p_hi:.0f} %", out
+    fit_ = _grid_fit(out, range(0, 31), range(5, 101, 5), (0.3, 0.4, 0.5, 0.6, 0.8, 1.0, 1.25, 1.5, 2.0, 2.5))
+    if fit_ is None:
+        return None, "keine Anpassung möglich", out
+    curve, err = fit_
+    if err > CURVE_MAX_RMSE:
+        return None, f"Messpunkte streuen zu stark (Abweichung {_de(err, 2)})", out
+    curve.src, curve.rmse = "Lernlauf", err
+    if ref[0] < 100:
+        curve.note = f"Vergleichsstufe {ref[0]:.0f} % gilt als voller Durchfluss"
+    return curve, "", out
+
+
+ROOM_GRID_P0 = (0, 5, 10, 15, 20)
+ROOM_GRID_P1 = (20, 25, 30, 40, 50, 60, 80)
+ROOM_GRID_G = (0.5, 1.0, 2.0)
+
+
+# --------------------------------------------------------------------------- room model
 
 
 def _solve(a: list[list[float]], b: list[float]) -> list[float] | None:
@@ -96,11 +272,14 @@ class Model:
         return t + self.a * u * (vl - t) - self.b * (t - out) + self.c * pv + self.d
 
 
-def fit(hours: list[dict[str, Any]], slug: str) -> Model | None:
-    """Fit the room model on hourly rows. Each row: t (hour index), vl, out, pv, heat (share), T[slug], u[slug]."""
+def fit(hours: list[dict[str, Any]], slug: str, taus: Iterable[int] | None = None) -> Model | None:
+    """Fit the room model on hourly rows. Each row: t (hour index), vl, out, pv, heat (share), T[slug], u[slug].
+
+    Only hours with heating (≥ 60 % of the hour): during hot water and defrost the floor gets no heat at all.
+    """
     rows = {int(h["t"]): h for h in hours}
     best: Model | None = None
-    for tau in range(TAU_MAX + 1):
+    for tau in (range(TAU_MAX + 1) if taus is None else taus):
         xs: list[list[float]] = []
         ys: list[float] = []
         for k, h in rows.items():
@@ -134,10 +313,112 @@ def fit(hours: list[dict[str, Any]], slug: str) -> Model | None:
     return best
 
 
+def unit_u(parts: list[tuple[float, float]]) -> float | None:
+    """Effect of a room or zone: flow shares weighted with the design flow of each circuit. parts: (q, u)."""
+    if not parts:
+        return None
+    total = sum(q for q, _ in parts)
+    if total <= 0:
+        return sum(u for _, u in parts) / len(parts)
+    return sum(q * u for q, u in parts) / total
+
+
+def rows_for(hours: list[dict[str, Any]], unit: str, valves: list[int], weights: dict[int, float],
+             curves: dict[int, Curve], fallback_key: str | None = None) -> list[dict[str, Any]]:
+    """Hourly rows with T and u of one unit (room or zone), u recomputed from the raw percent with the curves.
+
+    Rows from before 0.5.0 have no raw values: they keep the stored room share (rooms only).
+    """
+    out = []
+    for h in hours:
+        p, f = h.get("p") or {}, h.get("f") or {}
+        parts = []
+        for v in valves:
+            key = str(v)
+            if key in p:
+                parts.append((weights[v], curves.get(v, DEFAULT_CURVE).u(p[key])))
+            elif key in f:
+                parts.append((weights[v], f[key]))
+            else:
+                parts = None
+                break
+        u = unit_u(parts) if parts else None
+        if u is None and fallback_key is not None:
+            u = (h.get("u") or {}).get(fallback_key)
+        t = (h.get("T") or {}).get(unit)
+        out.append({"t": h["t"], "heat": h.get("heat"), "vl": h.get("vl"), "out": h.get("out"), "pv": h.get("pv"),
+                    "T": {unit: t} if t is not None else {}, "u": {unit: u} if u is not None else {}})
+    return out
+
+
+def _variation(hours: list[dict[str, Any]], knx: list[int]) -> str:
+    """'' if the percent values moved enough to say something about the curve, else why not."""
+    spread = []
+    for h in hours:
+        p = h.get("p") or {}
+        vals = [p[str(v)] for v in knx if str(v) in p]
+        if vals and (h.get("heat") or 0) >= 0.6:
+            spread.append(sum(vals) / len(vals))
+    if len(spread) < 48:
+        return f"erst {len(spread)} Heizstunden mit Stellantrieb (mindestens 48)"
+    m = sum(spread) / len(spread)
+    sd = math.sqrt(sum((x - m) ** 2 for x in spread) / len(spread))
+    if sd < 3.0:
+        return "der Stellwert hat sich kaum bewegt: noch keine Aussage über die Kennlinie"
+    return ""
+
+
+def compare_curves(hours: list[dict[str, Any]], unit: str, valves: list[int], weights: dict[int, float],
+                   cur: dict[int, Curve], trial: dict[int, Curve], knx: list[int],
+                   tau: int | None) -> tuple[float, float, str]:
+    """Room model quality with a proposed curve against the current one: (r² new, r² now, why no answer)."""
+    why = _variation(hours, knx)
+    if why:
+        return 0.0, 0.0, why
+    taus = None if tau is None else [tau]
+    a = fit(rows_for(hours, unit, valves, weights, cur), unit, taus)
+    b = fit(rows_for(hours, unit, valves, weights, trial), unit, taus)
+    return (b.r2 if b else 0.0), (a.r2 if a else 0.0), ""
+
+
+def curve_from_room(hours: list[dict[str, Any]], unit: str, valves: list[int], weights: dict[int, float],
+                    curves: dict[int, Curve], knx: list[int], tau: int | None) -> tuple[Curve | None, float, float, str]:
+    """Which curve explains the room best? Same candidate curve for all actuators of the unit.
+
+    Returns (best curve or None, its r², r² with the current curves, why not).
+    """
+    why = _variation(hours, knx)
+    if why:
+        return None, 0.0, 0.0, why
+    taus = None if tau is None else [tau]
+    cur = fit(rows_for(hours, unit, valves, weights, curves), unit, taus)
+    r2_now = cur.r2 if cur else 0.0
+    best: tuple[Curve, float] | None = None
+    for p0 in ROOM_GRID_P0:
+        for p1 in ROOM_GRID_P1:
+            if p1 < p0 + 10:
+                continue
+            for g in ROOM_GRID_G:
+                c = Curve(float(p0), float(p1), g, "Raumreaktion")
+                trial = dict(curves)
+                for v in knx:
+                    trial[v] = c
+                mdl = fit(rows_for(hours, unit, valves, weights, trial), unit, taus)
+                if mdl is not None and mdl.a > 0 and (best is None or mdl.r2 > best[1] + 1e-6):
+                    best = (c, mdl.r2)
+    if best is None:
+        return None, 0.0, r2_now, "kein Modell anpassbar"
+    return best[0], best[1], r2_now, ""
+
+
+# --------------------------------------------------------------------------- controller
+
+
 def predict(model: Model, t_now: float, u_past: list[float], u_new: float, vl: float, out: float, pv: float) -> float:
     """Room temperature after tau + HORIZON_EXTRA hours if u_new is set now.
 
-    u_past are the shares of the last tau hours (oldest first); they still act during the dead time.
+    u_past are the shares of the last tau hours (oldest first); they still act during the dead time, so heat
+    that is already on its way counts and is not ordered a second time.
     """
     t = t_now
     pending = list(u_past[-model.tau:]) if model.tau else []
@@ -149,41 +430,117 @@ def predict(model: Model, t_now: float, u_past: list[float], u_new: float, vl: f
     return t
 
 
-def choose(model: Model, soll: float, t_now: float, u_past: list[float], pct_now: float, lo: float,
-           vl: float, out: float, pv: float, to_u) -> tuple[float, float, float]:
-    """Best percent for the forecast: (percent, forecast with it, forecast if nothing changes)."""
-    keep = predict(model, t_now, u_past, to_u(pct_now), vl, out, pv)
+def _band(u_now: float, base: float, max_du: float, corr: float) -> tuple[float, float]:
+    lo = max(0.0, u_now - max_du, min(u_now, base - corr))
+    hi = min(1.0, u_now + max_du, max(u_now, base + corr))
+    return lo, hi
+
+
+def choose(model: Model, soll: float, t_now: float, u_past: list[float], u_now: float, base: float,
+           eff: Callable[[float], float], vl: float, out: float, pv: float, max_du: float,
+           corr: float) -> tuple[float, float, float]:
+    """Best requested effect for the forecast: (effect, forecast with it, forecast if nothing changes).
+
+    eff maps a requested effect to what the valves really deliver (minimum percent, curve plateaus).
+    The cost has three parts: distance to soll, size of the change, distance to the base position.
+    """
+    keep = predict(model, t_now, u_past, eff(u_now), vl, out, pv)
     if abs(keep - soll) <= DEADBAND_K:
-        return pct_now, keep, keep
-    lo_c = max(lo, pct_now - MAX_STEP)
-    hi_c = min(100.0, pct_now + MAX_STEP)
-    best = (pct_now, keep, (keep - soll) ** 2)
-    p = math.ceil(lo_c)
-    while p <= hi_c:
-        f = predict(model, t_now, u_past, to_u(p), vl, out, pv)
-        cost = (f - soll) ** 2 + CHANGE_COST * (p - pct_now) ** 2
+        return u_now, keep, keep
+    lo, hi = _band(u_now, base, max_du, corr)
+    best = (u_now, keep, (keep - soll) ** 2 + BASE_COST_U * (u_now - base) ** 2)
+    k = math.ceil(lo / U_GRID - 1e-9)
+    while k * U_GRID <= hi + 1e-9:
+        u = round(k * U_GRID, 4)
+        f = predict(model, t_now, u_past, eff(u), vl, out, pv)
+        cost = (f - soll) ** 2 + CHANGE_COST_U * (u - u_now) ** 2 + BASE_COST_U * (u - base) ** 2
         if cost < best[2] - 1e-9:
-            best = (float(p), f, cost)
-        p += 1
+            best = (u, f, cost)
+        k += 1
     return best[0], best[1], keep
 
 
-def fallback(soll: float, t_now: float, trend: float | None, pct_now: float, lo: float) -> tuple[float, float]:
-    """Without a model: step proportional to where the room is heading. Returns (percent, expected deviation)."""
+def fallback(soll: float, t_now: float, trend: float | None, u_now: float, base: float, max_du: float,
+             corr: float) -> tuple[float, float]:
+    """Without a model: step proportional to where the room is heading. Returns (effect, expected deviation)."""
     e = t_now - soll + (trend or 0.0) * FALLBACK_LOOK_H
     if abs(e) < FALLBACK_MIN_K:
-        return pct_now, e
-    step = max(-FALLBACK_MAX_STEP, min(FALLBACK_MAX_STEP, -FALLBACK_GAIN * e))
-    step = round(step) or (-1 if e > 0 else 1)
-    return float(min(100.0, max(lo, pct_now + step))), e
+        return u_now, e
+    lo, hi = _band(u_now, base, max_du, corr)
+    step = -FALLBACK_GAIN_U * e
+    return round(min(hi, max(lo, u_now + step)), 2), e
 
 
-def pct_to_u(pct: float) -> float:
-    """Share of full flow for a percent value. Thermal drives lag: below ~10 % they barely open.
+def plan_pcts(u: float, curves: dict[int, Curve], mins: dict[int, float], current: dict[int, float | None]) -> dict[int, float]:
+    """Percent per valve for a requested effect: each through its own curve, never below its minimum.
 
-    Measured 10./11.12.2026: return at 40 % equal to 100 %, the drop starts below. Linear above 10 % is a
-    first guess; the room model absorbs the scale.
+    In the plateau (full effect) a valve that is already there stays where it is: no movement without effect.
     """
-    if pct <= 0:
-        return 0.0
-    return min(1.0, max(0.02, (pct - 5.0) / 45.0)) if pct < 50 else 1.0
+    out = {}
+    for v, c in curves.items():
+        cur = current.get(v)
+        if u >= 0.999 and cur is not None and cur >= c.p1:
+            out[v] = float(cur)
+            continue
+        p = math.ceil(c.pct(u) - 1e-6) if u > U_FLOOR else math.ceil(c.p0)
+        out[v] = float(min(100.0, max(mins.get(v, 0.0), p)))
+    return out
+
+
+# --------------------------------------------------------------------------- heating curve
+
+
+@dataclass
+class UnitDay:
+    """Means of the last day for one room or zone (heating hours only)."""
+
+    unit: str
+    name: str
+    dev: float          # Raum − Soll
+    u: float            # Wirkung der Ventile (1 = alles offen)
+    t: float            # Raumtemperatur
+    n: int
+
+
+@dataclass
+class CurveVerdict:
+    verdict: str        # "hoch", "tief", "passt", "" (zu wenig Daten)
+    leit: str | None
+    dvl: float | None = None
+    text: str = ""
+    units: list[dict[str, Any]] = field(default_factory=list)
+
+
+def heating_verdict(days: list[UnitDay], vl: float | None, out: float | None, tol: float) -> CurveVerdict:
+    """Is the heating curve right? Judged by the room that needs the most (the Leitraum).
+
+    Right = the Leitraum is (almost) fully open and just reaches its temperature. All rooms throttled and none
+    too cold = Vorlauf higher than needed. Leitraum open and still too cold = curve too low.
+    """
+    units = [{"unit": d.unit, "name": d.name, "dev": round(d.dev, 2), "u": round(d.u, 2)} for d in days]
+    if len(days) < 3 or vl is None:
+        return CurveVerdict("", None, None, "Noch zu wenig Daten (mindestens 3 Räume mit 12 Heizstunden).", units)
+    leit = max(days, key=lambda d: (round(d.u, 2), -d.dev))
+    cold = [d for d in days if d.dev < -tol]
+    if leit.u >= 0.9 and leit.dev < -tol:
+        return CurveVerdict("tief", leit.unit, None,
+                            f"Leitraum {leit.name}: Ventile offen ({leit.u * 100:.0f} %) und trotzdem "
+                            f"{_de(abs(leit.dev))} K zu kalt. Mehr geht nur über die Heizkurve: etwas anheben.",
+                            units)
+    if not cold:
+        dvl = 0.0
+        if leit.u < 0.75:
+            dvl = max(dvl, (1.0 - leit.u) * (vl - leit.t) * 0.5)
+        if leit.dev > tol and out is not None and leit.t - out > 3:
+            dvl = max(dvl, leit.dev * (vl - out) / (leit.t - out) * 0.7)
+        if dvl >= 0.4:
+            dvl = min(3.0, max(0.5, round(dvl * 2) / 2))
+            why = (f"alle Räume gedrosselt, selbst der Leitraum {leit.name} nur {leit.u * 100:.0f} %" if leit.u < 0.75
+                   else f"selbst der Leitraum {leit.name} ist {_de(leit.dev)} K zu warm")
+            return CurveVerdict("hoch", leit.unit, dvl,
+                                f"Vorlauf höher als nötig: {why}, kein Raum zu kalt. Vorlauf etwa "
+                                f"{_de(dvl)} K senken (Heizkurve flacher oder nach unten verschieben). Spart Strom.",
+                                units)
+    return CurveVerdict("passt", leit.unit, None,
+                        f"Heizkurve passt: Leitraum {leit.name} mit {leit.u * 100:.0f} % Wirkung, "
+                        f"{_de(leit.dev, 1, True)} K zum Soll.", units)

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "fbh_smart_balance"
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 
 CONF_VL = "vl_entity"
 CONF_OUTDOOR = "outdoor_entity"
@@ -48,6 +48,15 @@ HIST_KEEP_HOURS = 240       # Stundenwerte für das Raummodell (10 Tage)
 AUTO_CHECK_MIN = 15         # Automatik prüft so oft
 AUTO_HOLD_HOURS = 4         # nach einem Handeingriff pausiert die Automatik so lange
 RESEND_MIN = 15             # Stellwerte so oft neu senden (für den Notbetrieb im Aktor)
+BASE_INTERVAL_H = 24        # Grundstellung höchstens so oft anpassen
+BASE_MIN_CHECKS = 48        # ... und nur mit so vielen Prüfungen im Heizbetrieb seitdem (48 × 15 min = 12 h)
+BASE_DAY_MAX = 0.10         # ... um höchstens so viel Wirkung je Anpassung
+TREND_SAME_DIR_MIN = 180    # Trend-Modus: noch ein Schritt in dieselbe Richtung frühestens nach so vielen Minuten
+TREND_OTHER_DIR_MIN = 120   # ... ein Schritt zurück frühestens nach so vielen
+TREND_TURN_K = 0.03         # K/h: bewegt sich der Raum schon so schnell Richtung Soll, kein weiterer Schritt
+CURVE_CHECK_H = 24          # Kennlinien aus der Raumreaktion so oft prüfen
+EVAL_DAY_HOURS = 24         # Heizkurve: Mittel über so viele Stunden
+EVAL_DAY_MIN_HOURS = 12     # ... davon mindestens so viele mit Heizbetrieb je Raum
 DEFAULT_PV = "sensor.gesamt_pv_erzeugniss"
 
 DEFAULT_SETTINGS: dict = {
@@ -65,6 +74,12 @@ DEFAULT_SETTINGS: dict = {
     "learn_steps": [100, 70, 50, 30],  # Lernlauf: Stellwerte in dieser Reihenfolge
     "learn_min": 60,            # Minuten Heizbetrieb je Stufe mindestens
     "learn_max": 120,           # ... und höchstens, wenn der Rücklauf nicht zur Ruhe kommt
+    "leitraum": "",             # Raum oder Zone, deren Grundstellung immer ganz offen bleibt ("" = keiner)
+    "safety": {                 # gilt für Automatik, Lernlauf und Stellwerte aus der App
+        "min_total": 50.0,      # geschätzter Gesamtdurchfluss nie unter so viel % der Auslegung (eigene Grenze)
+        "flow_entity": "",      # optional: Volumenstrom der Wärmepumpe in Home Assistant
+        "flow_min": None,       # ... und die Grenze dafür (Einheit wie der Sensor, Herstellerwert)
+    },
 }
 
 # Gemessene Schließpunkte (Test 06.12.2026). Weitere lernt die App selbst.
@@ -122,6 +137,29 @@ ROOMS: list[dict] = [
 ]
 
 ROOM_BY_SLUG = {r["slug"]: r for r in ROOMS}
+
+# Reserve je Raum aus Heizlast (01.10.2026) und Abgleich v2: Normleistung der Fußbodenheizung 50/40 °C geteilt
+# durch die Raumheizlast (Spalte Qhk/Qr). Räume aus mehreren Heizlast-Räumen nach Heizlast gewichtet.
+ROOM_DESIGN: dict[str, dict] = {
+    "wohnzimmer": {"reserve": 1.41, "last": 2760, "quelle": "Wohnzimmer EG 1,3 und halbes Essen 2,1"},
+    "diele_wohnzimmer": {"reserve": 6.15, "last": 452, "quelle": "Diele EG 33,7 und halbes Essen 2,1"},
+    "kueche": {"reserve": 1.1, "last": 751, "quelle": "Küche EG"},
+    "schlafzimmer": {"reserve": 1.7, "last": 1112, "quelle": "Eltern OG"},
+    "badezimmer": {"reserve": 1.1, "last": 679, "quelle": "Bad OG, Auslegung 24 °C"},
+    "buero_fia": {"reserve": 1.4, "last": 1009, "quelle": "Kind rechts"},
+    "thea": {"reserve": 2.0, "last": 804, "quelle": "Kind links"},
+    "diele_og": {"reserve": None, "last": -111, "quelle": "Diele OG: Heizlast negativ, wird von den Nachbarräumen mitgeheizt"},
+    "wohnzimmer_elw": {"reserve": 2.13, "last": 2011, "quelle": "Wohnraum/Küche DG 2,9 und Schlafen DG 1,0"},
+    "bad_elw": {"reserve": 1.1, "last": 810, "quelle": "Bad DG, Auslegung 24 °C",
+                "note": "zusätzlich ein Heizkörper mit Thermostatventil: zwei Wärmequellen"},
+}
+
+# Räume ohne Wand dazwischen: werden als eine Einheit bewertet und geregelt
+ZONES: dict[str, dict] = {
+    "eg_offen": {"name": "EG offen", "rooms": ["wohnzimmer", "diele_wohnzimmer"],
+                 "reserve": 2.08, "text": "Wohnzimmer, Diele und Essen sind offen zueinander"},
+}
+ZONE_OF: dict[str, str] = {slug: key for key, z in ZONES.items() for slug in z["rooms"]}
 
 # Feuchte, wo der Name nicht zum Temperatursensor passt
 HUMIDITY: dict[str, str] = {

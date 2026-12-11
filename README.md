@@ -27,7 +27,7 @@ Ein Ventil mit Stellantrieb (z. B. thermischer Antrieb an einem KNX-Heizungsakto
 - Voraussetzung: In Home Assistant gibt es je Ventil einen Regler (`number.…`), der den Stellwert 0–100 % an den Aktor schickt und dessen Status zurückliest.
 - Unter **Ventile** das Ventil antippen und bei **Stellantrieb (KNX)** die `entity_id` des Reglers eintragen. Leer speichern macht es wieder zum Handventil.
 - Im Raum zeigt das Ventil dann den Stellwert. **Stellwert ändern** setzt ihn, **Lernlauf starten** fährt die eingestellten Stufen ab (Standard 100 → 70 → 50 → 30 %).
-- Je Stufe wird gewartet, bis der Rücklauf ruhig ist: mindestens 40, höchstens 120 Minuten Heizbetrieb. Abtauung und Warmwasser zählen nicht. Danach steht wieder der Stellwert von vorher.
+- Je Stufe wird gewartet, bis die Spreizung ruhig ist: mindestens 60, höchstens 120 Minuten Heizbetrieb. Abtauung und Warmwasser zählen nicht. Danach steht wieder der Stellwert von vorher.
 - Ergebnis je Stufe: Rücklauf, Spreizung, Raumtemperatur und deren Trend. Es steht im Raum, im Protokoll und im Export (`V…_modus`, `V…_stellwert`, `V…_lernstufe`).
 - Räume, deren Ventile alle einen Stellantrieb haben, bekommen keine Hand-Empfehlungen mehr. Geregelt wird in dieser Version noch nicht.
 
@@ -43,6 +43,34 @@ Für Räume, deren Ventile alle einen Stellantrieb haben.
 - Keine Entscheidung bei Abtauung, Warmwasser, Lüften, Pause oder während eines Lernlaufs. Ein Handeingriff (Regler in HA oder App) pausiert die Automatik für 4 Stunden.
 - Stellwerte werden alle 15 Minuten neu gesendet. Dann kann im Aktor der Notbetrieb eingeschaltet werden (Ausfall nach 30 min → fester Stellwert).
 - Jede Entscheidung steht mit Grund im Protokoll. Export: `…_automatik`, `…_prognose`, `…_durchfluss`, `…_modell_r2`, `…_modell_totzeit`, `V…_mindest`.
+
+## Grundstellung, Zone, Kennlinie, Sicherheit, Heizkurve (ab 0.5.0)
+
+**Grundstellung + Korrektur.** Jeder Raum (oder jede Zone) mit Automatik hat eine Grundstellung: die Wirkung, mit der er im Mittel auf Soll bleibt. Start ist der Stellwert beim Einschalten. Höchstens einmal in 24 h, und nur nach mindestens 12 h Heizbetrieb, wird sie um höchstens 10 % Wirkung Richtung Mittel des tatsächlich Gebrauchten verschoben. Darum herum korrigiert die Automatik kurz; Korrekturen ziehen wieder zur Grundstellung zurück. Ergebnis: Dauerdurchfluss statt Auf und Zu.
+
+**Wartezeit.** Mit Raummodell rechnet die Prognose die schon gesendete, noch nicht angekommene Wärme mit. Ohne Modell (Trend) kommt ein weiterer Schritt in dieselbe Richtung frühestens nach 180 min und nur, wenn der Raum sich nicht schon Richtung Soll bewegt; ein Schritt zurück nach 120 min. Entschieden wird nur, wenn der Aktor den letzten Stellwert bestätigt hat.
+
+**Reserve laut Heizlast** (Normleistung Fußbodenheizung ÷ Raumheizlast, Heizlast 01.10.2026):
+
+| Reserve | Räume | Startwert | Schritt | Korrektur | Mindest-Stellwert |
+|---|---|---|---|---|---|
+| knapp (< 1,25) | Küche, Badezimmer, Bad ELW | 60 % | 8 % | ± 25 % | mindestens 30 % |
+| mittel | Schlafzimmer, Büro Fia | 45 % | 12 % | ± 35 % | aus dem Abgleich |
+| viel (≥ 1,8) | Thea, Wohnzimmer ELW, Zone EG offen (Wohnzimmer 1,4 und Diele Wohnzimmer zusammen 2,1) | 35 % | 15 % | ± 50 % | aus dem Abgleich |
+
+Diele OG hat eine negative Heizlast (wird mitgeheizt) und zählt nicht für die Heizkurve. Bad ELW hat zusätzlich einen Heizkörper.
+
+**Zone EG offen.** Wohnzimmer und Diele Wohnzimmer (mit Essen) sind offen zueinander. Bewertet wird das Mittel der Abweichungen beider Räume, empfohlen wird ein Ventil der ganzen Zone (Handventile), geregelt wird die Zone als eine Einheit (sobald alle Ventile Antriebe haben).
+
+**Kennlinie je Stellantrieb.** Stellwert → Wirkung mit drei Zahlen: Wirkung ab p0 %, voll ab p1 %, Form g. Annahme bis gelernt: 5 / 50 / 1. Gerechnet wird in Wirkung, die Kennlinie macht daraus je Ventil den Stellwert; im Plateau wird nicht bewegt.
+- Nach einem Lernlauf: Vorschlag aus Rücklauf, Spreizung und Raumtemperatur (Schätzung, kein gemessener Durchfluss). Übernommen wird er erst, wenn das Raummodell mit ihm mindestens gleich gut ist (oder von Hand). Liegt der Rücklauf weniger als 1,5 K über der Raumtemperatur (Küche), sagt die Spreizung nichts: dann kommt die Kennlinie aus der Raumreaktion.
+- Einmal am Tag sucht die App die Kennlinie, mit der das Raummodell den Raum am besten erklärt. Ist sie deutlich besser (Güte + 0,03), wird sie übernommen. Voraussetzung: 48 Heizstunden mit Stellantrieb und ein Stellwert, der sich bewegt hat.
+
+**Sicherheit.** Gilt für Automatik, Lernlauf und Stellwerte aus der App. Der geschätzte Gesamtdurchfluss aller Kreise fällt nie unter die eingestellte Grenze (Standard 50 % der Auslegung, eigene Grenze der App). Optional ein Volumenstrom-Sensor der Wärmepumpe mit Grenze: fehlt der Wert oder liegt er darunter, drosselt die App nicht weiter. Öffnen geht immer. Den Mindestdurchfluss der Wärmepumpe sichert die Hydraulik, nicht die App.
+
+**Heizkurve am Leitraum.** Jede Stunde über die letzten 24 h Heizbetrieb: der Raum mit der höchsten Wirkung ist der Leitraum. Leitraum offen und zu kalt → Heizkurve anheben. Alle Räume gedrosselt (Leitraum unter 75 %) oder selbst der offene Leitraum zu warm, und kein Raum zu kalt → Vorschlag „Vorlauf etwa X K senken“. Ein fester Leitraum (Einstellungen) behält seine Grundstellung ganz offen.
+
+Export ab 0.5.0: `app_leitraum`, `app_heizkurve`, `app_vorlauf_senken`, `app_gesamtdurchfluss`, `eg_offen_ist`, `eg_offen_automatik`, `…_grundstellung`, `…_korrektur`, `V…_kennlinie`, `V…_wirkung`, `V…_grundstellung`.
 
 ## Installation (HACS)
 
