@@ -40,6 +40,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     manager = Manager(hass, {**entry.data, **entry.options})
     await manager.async_load()
     domain_data["manager"] = manager
+    entry.async_on_unload(manager.async_start())
 
     async def _sample(now) -> None:
         await manager.async_sample()

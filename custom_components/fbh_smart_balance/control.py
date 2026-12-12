@@ -628,9 +628,14 @@ def heating_verdict(days: list[UnitDay], vl: float | None, out: float | None, to
     leit = max(days, key=lambda d: (round(d.u, 2), -d.dev))
     cold = [d for d in days if d.dev < -tol]
     if leit.u >= 0.9 and leit.dev < -tol:
-        return CurveVerdict("tief", leit.unit, None,
+        up = abs(leit.dev)
+        if out is not None and leit.t - out > 3:
+            up = abs(leit.dev) * (vl - out) / (leit.t - out) * 0.7
+        up = min(3.0, max(0.5, round(up * 2) / 2))
+        return CurveVerdict("tief", leit.unit, -up,
                             f"Leitraum {leit.name}: Ventile offen ({leit.u * 100:.0f} %) und trotzdem "
-                            f"{_de(abs(leit.dev))} K zu kalt. Mehr geht nur über die Heizkurve: etwas anheben.",
+                            f"{_de(abs(leit.dev))} K zu kalt. Mehr geht nur über die Heizkurve: Vorlauf etwa "
+                            f"{_de(up)} K anheben.",
                             units)
     if not cold:
         dvl = 0.0

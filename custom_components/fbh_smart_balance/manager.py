@@ -13,7 +13,8 @@ import re
 from statistics import mean, median
 from typing import Any
 
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
@@ -21,11 +22,15 @@ from .const import (
     AIR_DROP_K,
     AIR_MAX_HOURS,
     AIR_RECOVER_K,
+    AIR_SHORT_K,
     AIR_WINDOW_MIN,
     AMB_DEFAULT,
     AUTO_CHECK_MIN,
     AUTO_HOLD_HOURS,
     BASE_DAY_MAX,
+    CLIMATE,
+    BASE_DAY_MAX_FAR,
+    BASE_FAR,
     BASE_INTERVAL_H,
     BASE_MIN_CHECKS,
     CLOSE_SEED,
@@ -55,6 +60,7 @@ from .const import (
     FAST_STEP_FACTOR,
     FAST_STEP_MIN,
     FOREIGN_MIN_PCT,
+    FORECAST_HOURS,
     HUMIDITY,
     KNX_DEFAULT,
     LEARN_STEADY_K,
@@ -72,6 +78,7 @@ from .const import (
     PROBE_PARALLEL,
     PROBE_STEP_MIN,
     PROBE_STEP_PCT,
+    PV_FORECAST,
     RESEND_MIN,
     ROOM_BY_SLUG,
     ROOM_DESIGN,
@@ -87,10 +94,15 @@ from .const import (
     TREND_TURN_K,
     TREND_WAIT_HOURS,
     VALVES,
+    SAFETY_MIN_TOTAL,
     VERSION,
+    WEATHER_ENTITY,
     WINDOW_DEBOUNCE_MIN,
     WINDOWS,
     ZONE_OF,
+    ZONE_TRIM_MAX,
+    ZONE_TRIM_MIN,
+    ZONE_TRIM_PER_K,
     ZONES,
 )
 from .control import (
@@ -102,6 +114,7 @@ from .control import (
     choose,
     compare_curves,
     curve_from_return,
+    SHARE_FLOOR,
     curve_from_points,
     curve_from_room,
     design_share,
@@ -184,6 +197,8 @@ class Manager:
         self._csv_pending: list[tuple[str, list[str], list[str]]] = []
         self._csv_busy = False
         self._soll_pending: dict[str, float | None] = {}
+        self._soll_src: dict[str, str] = {}
+        self._climate_echo: dict[str, float] = {}
         self._last_heating: bool | None = None
         self._curve_run = 0
 
@@ -251,6 +266,8 @@ class Manager:
         data.setdefault("win", {})
         data.setdefault("passive", {})
         data.setdefault("boot", [])
+        for key in ("probe", "probe_t", "step", "forecast"):
+            data.setdefault(key, {})
         safety = settings.get("safety")
         if not isinstance(safety, dict):
             safety = {}
@@ -276,10 +293,14 @@ class Manager:
             self.log("System", None, "Eingerichtet. Startstellungen aus dem Abgleich, V8 und V12 bewusst zu.")
         elif updated or "target_init" not in data:
             self.log("System", None, f"Version {VERSION}. Stellungen, Wunschtemperaturen und Gelerntes bleiben erhalten.")
-        data.setdefault("probe", {})
-        data.setdefault("probe_t", {})
         if old_version == "0.6.0" and data.get("preset_060"):
             self._update_061()
+        if old_version in ("0.6.0", "0.6.1") and data.get("preset_060"):
+            safety = self.settings.setdefault("safety", {})
+            if (safety.get("min_total") or 0) == 50:
+                safety["min_total"] = SAFETY_MIN_TOTAL
+            self.log("System", None, f"Version {VERSION}: Mindest-Durchfluss {safety.get('min_total')} % (die Wärmepumpe "
+                                     f"hat hinter der Weiche ihren eigenen Durchfluss), Wettervorhersage im Protokoll.")
         data["target_init"] = True
         if updated:
             # Lernläufe aus 0.4.x: Vorschlag für die Kennlinie gleich aus den vorhandenen Stufen
@@ -542,7 +563,10 @@ class Manager:
 
     def share(self, v: int) -> float:
         """Hydraulic share of a circuit: design flow / flow of an open valve (Abgleich)."""
-        return design_share(VALVES[v]["q"], float(self.settings.get("q_open") or 2.3))
+        room = VALVES[v]["room"]
+        trim = ((self.data["auto"].get(self.unit_of(room)) or {}).get("trim") or {}).get(room, 1.0)
+        base = design_share(VALVES[v]["q"], float(self.settings.get("q_open") or 2.3))
+        return max(SHARE_FLOOR, min(1.0, base * trim))
 
     def _plan(self, valves: list[int], u: float, current: dict[int, float | None]) -> dict[int, float]:
         """Percent per valve for an effect of the unit, distributed as the hydraulic calculation says."""
@@ -670,6 +694,11 @@ class Manager:
         # ab 0.6.1: die Lernkurve je Ventil
         for v in VALVES:
             head += [f"V{v}_kennpunkte", f"V{v}_messpunkte"]
+        # ab 0.6.2: Vorhersage (nur mitgeschrieben) und der letzte Schritt der Automatik je Ventil
+        head += [f"prognose_aussen_{h}h" for h in FORECAST_HOURS] + ["prognose_aussen_min24h", "prognose_aussen_max24h"]
+        head += [name for name, _ in PV_FORECAST]
+        for v in VALVES:
+            head += [f"V{v}_schritt"]
         return head
 
     def _snapshot_cols(self) -> list[str]:
@@ -738,6 +767,12 @@ class Manager:
             pts = (self.data["vcurve"].get(str(v)) or {}).get("pts") or []
             row += [" ".join(f"{p:.0f}:{_de(q, 2)}" for p, q in pts),
                     " ".join(f"{x['pct']}:{_de(x['rl'])}:{_de(x['sp'])}:{x['n']}" for x in self.passive_steps(v))]
+        fc = self.data.get("forecast") or {}
+        row += [_de(fc.get(str(h))) for h in FORECAST_HOURS] + [_de(fc.get("min24")), _de(fc.get("max24"))]
+        row += [_de(self._num(entity), 1) for _, entity in PV_FORECAST]
+        for v in VALVES:
+            step = self.data["step"].get(str(v)) or {}
+            row += ["" if not step else f"{step['d']:+d}"]
         return row
 
     def log(self, typ: str, slug: str | None, text: str, valve: int | None = None,
@@ -794,7 +829,8 @@ class Manager:
                 continue
             self.log(
                 "Soll", slug,
-                f"Wunschtemperatur {_de(old) or '–'} → {_de(new) or '–'} °C",
+                f"Wunschtemperatur {_de(old) or '–'} → {_de(new) or '–'} °C"
+                f"{' (' + self._soll_src.pop(slug) + ')' if self.data.get('preset_060') and slug in self._soll_src else ''}",
                 before=f"{_de(old)} °C" if old is not None else "",
                 after=f"{_de(new)} °C" if new is not None else "",
                 reco=self._reco(slug),
@@ -847,14 +883,87 @@ class Manager:
                 self.set_valve(v, t, quiet=True)
         self._save()
 
-    def set_soll(self, slug: str, value: float | None) -> None:
+    # ------------------------------------------------- Homematic-Raumregler
+
+    def async_start(self):
+        """Listen to the Homematic room controllers. Returns the function that stops listening."""
+        by_entity = {e: slug for slug, e in CLIMATE.items()}
+
+        @callback
+        def _changed(event) -> None:
+            new, old = event.data.get("new_state"), event.data.get("old_state")
+            if not self.data.get("preset_060") or new is None or old is None:
+                return
+            temp, before = new.attributes.get("temperature"), old.attributes.get("temperature")
+            entity = new.entity_id
+            if temp is not None and before is None:
+                # der Regler taucht nach einem Neustart wieder auf: kein Dreh, er bekommt den Wert der App zurück
+                soll = self.data["soll"].get(by_entity[entity])
+                if soll is not None and self.data.get("climate_init"):
+                    self._push_climate(by_entity[entity], float(soll))
+                return
+            if temp is None or temp == before:
+                return
+            value = min(max(round(float(temp) * 2) / 2, 14.0), 26.0)
+            if self._climate_echo.get(entity) == value:
+                self._climate_echo.pop(entity, None)
+                return                      # das war unser eigener Wert
+            self.set_soll(by_entity[entity], value, source="am Thermostat")
+
+        return async_track_state_change_event(self.hass, list(CLIMATE.values()), _changed)
+
+    def _push_climate(self, slug: str, value: float) -> None:
+        entity = CLIMATE.get(slug)
+        if entity is None or not self.data.get("preset_060"):
+            return
+        state = self.hass.states.get(entity)
+        if state is None or state.attributes.get("temperature") == value:
+            return
+        self._climate_echo[entity] = value
+
+        async def _do() -> None:
+            try:
+                await self.hass.services.async_call(
+                    "climate", "set_temperature", {"entity_id": entity, "temperature": value}, blocking=True)
+            except Exception as err:  # noqa: BLE001 - whatever the climate integration raises ends up in the protocol
+                self._climate_echo.pop(entity, None)
+                self.log("Auffällig", slug, f"Wunschtemperatur {_de(value)} °C ließ sich nicht an den Raumregler "
+                                            f"senden ({entity}): {err}")
+
+        self.hass.async_create_task(_do(), name=f"{DOMAIN}_climate_{slug}")
+
+    def _climate_init(self) -> None:
+        """Once after the update: the Wunschtemperatur of the app goes to the room controllers."""
+        if self.data.get("climate_init") or not self.data.get("preset_060"):
+            return
+        states = [self.hass.states.get(e) for e in CLIMATE.values()]
+        if any(st is None or st.state in ("unknown", "unavailable") for st in states):
+            return
+        for slug in CLIMATE:
+            if self.data["soll"].get(slug) is not None:
+                self._push_climate(slug, float(self.data["soll"][slug]))
+        self.data["climate_init"] = True
+
+    def set_soll(self, slug: str, value: float | None, source: str = "in der App") -> None:
         if slug not in ROOM_BY_SLUG:
             raise ValueError(f"Unbekannter Raum {slug}")
         if value is not None:
             value = min(max(round(float(value) * 2) / 2, 14.0), 26.0)
+        if self.data.get("preset_060") and slug in ZONE_OF:
+            # ein Raum mit zwei Fühlern: die Wunschtemperatur gilt für beide
+            for other in ZONES[ZONE_OF[slug]]["rooms"]:
+                self._set_soll_room(other, value, source, push=not (other == slug and source == "am Thermostat"))
+        else:
+            self._set_soll_room(slug, value, source, push=source != "am Thermostat")
+        self._save()
+
+    def _set_soll_room(self, slug: str, value: float | None, source: str, push: bool) -> None:
+        if push and value is not None:
+            self._push_climate(slug, value)
         old = self.data["soll"].get(slug)
         if old == value:
             return
+        self._soll_src[slug] = source
         self._soll_pending.setdefault(slug, old)
         self.data["soll"][slug] = value
         self._reset_phase(slug)
@@ -863,7 +972,6 @@ class Manager:
             self.data["room_status"][slug] = "measuring"
         if value is not None and self.data.get("preset_060") and self.unit_of(slug) not in self.data["auto"]:
             self._auto_start(self.unit_of(slug))
-        self._save()
 
     def evaluate_room(self, slug: str) -> None:
         """'Jetzt bewerten': one step from the current room temperature, without waiting for a phase."""
@@ -1444,6 +1552,30 @@ class Manager:
             st["u"] = None
         self._fit_models()
 
+    async def _forecast_job(self, now: datetime) -> None:
+        """Outdoor temperature of the next hours from the weather entity. Only written down, nothing acts on it yet."""
+        entity = self.settings.get("weather_entity") or WEATHER_ENTITY
+        try:
+            res = await self.hass.services.async_call(
+                "weather", "get_forecasts", {"entity_id": entity, "type": "hourly"}, blocking=True, return_response=True)
+            rows = ((res or {}).get(entity) or {}).get("forecast") or []
+        except Exception:  # noqa: BLE001 - no weather integration, no forecast: the control does not depend on it
+            return
+        temps = []
+        for r in rows:
+            t = dt_util.parse_datetime(str(r.get("datetime") or ""))
+            if t is not None and r.get("temperature") is not None:
+                temps.append(((t - now).total_seconds() / 3600, float(r["temperature"])))
+        if not temps:
+            return
+        out: dict[str, Any] = {"t": now.isoformat()}
+        for h in FORECAST_HOURS:
+            near = min(temps, key=lambda x: abs(x[0] - h))
+            out[str(h)] = near[1] if abs(near[0] - h) <= 1.5 else None
+        day = [x for h, x in temps if 0 <= h <= 24]
+        out["min24"], out["max24"] = (min(day), max(day)) if day else (None, None)
+        self.data["forecast"] = out
+
     def _passive_tick(self, now: datetime) -> None:
         """Learning in normal operation, from the first minute: return, spread and room per percent value.
 
@@ -1928,6 +2060,8 @@ class Manager:
         long_open = first is not None and now - first >= timedelta(minutes=WINDOW_DEBOUNCE_MIN)
         if cur:
             begin = dt_util.parse_datetime(cur["t"]) or now
+            if ist is not None:
+                cur["low"] = min(cur.get("low", cur["ref"]), ist)
             if opened:
                 if long_open:
                     cur["win"] = True
@@ -1940,10 +2074,12 @@ class Manager:
                 start = dt_util.parse_datetime(cur["closed"]) or now
             minutes = (now - start).total_seconds() / 60
             back = ist is not None and ist >= cur["ref"] - AIR_RECOVER_K
-            if back or minutes >= AIR_MAX_HOURS * 60:
+            short = bool(cur.get("win")) and cur["ref"] - cur.get("low", cur["ref"]) < AIR_SHORT_K
+            if back or short or minutes >= AIR_MAX_HOURS * 60:
                 del air[slug]
                 total = (now - begin).total_seconds() / 60
                 why = (f"wieder {_de(ist)} °C" if back else
+                       f"kurz gelüftet, der Raum ist nur {_de(cur['ref'] - cur.get('low', cur['ref']))} K gefallen" if short else
                        f"nach {_de(AIR_MAX_HOURS, 0)} h noch {_de(ist)} °C, es wird trotzdem wieder gemessen")
                 self.log("Lüften", slug, f"Lüften vorbei nach {total:.0f} min: {why}.")
             return
@@ -2185,6 +2321,9 @@ class Manager:
                 self.log("Heizkurve", None, "Hinweis erledigt: es sind nicht mehr mehrere Räume bei offenen Ventilen zu kalt.")
             self.data["curve_hint"] = n_cold
         self._boot_send()
+        self._climate_init()
+        if self._samples % max(1, 60 // SAMPLE_MINUTES) == 0:
+            self.hass.async_create_task(self._forecast_job(now), name=f"{DOMAIN}_forecast")
         self._samples += 1
         if self._samples % max(1, DATA_LOG_MINUTES // SAMPLE_MINUTES) == 0:
             self.log("Messung", None, "")
@@ -2436,7 +2575,8 @@ class Manager:
             return
         avg = acc[0] / acc[1]
         old = float(st["base"])
-        delta = max(-BASE_DAY_MAX, min(BASE_DAY_MAX, avg - old))
+        limit = BASE_DAY_MAX_FAR if self.data.get("preset_060") and abs(avg - old) > BASE_FAR else BASE_DAY_MAX
+        delta = max(-limit, min(limit, avg - old))
         hours = acc[1] * AUTO_CHECK_MIN / 60
         st["base_t"], st["acc"] = now.isoformat(), [0.0, 0]
         if abs(delta) < 0.01:
@@ -2445,7 +2585,7 @@ class Manager:
             return
         new = round(old + delta, 3)
         st["base"] = new
-        cap = f", Schritt auf {BASE_DAY_MAX * 100:.0f} % begrenzt" if abs(avg - old) > BASE_DAY_MAX else ""
+        cap = f", Schritt auf {limit * 100:.0f} % begrenzt" if abs(avg - old) > limit else ""
         self.log("Automatik", unit,
                  f"Grundstellung angepasst: {self._base_txt(unit, old)} → {self._base_txt(unit, new)}. "
                  f"Mittel der letzten {hours:.0f} h Heizbetrieb: {avg * 100:.0f} % Wirkung{cap}.")
@@ -2499,6 +2639,15 @@ class Manager:
             devs.append(mean(recent) - float(solls[r]))
         soll = mean(float(x) for x in solls.values())
         ist = soll + mean(devs)
+        if len(rooms) > 1 and self.data.get("preset_060"):
+            # Zone: der wärmere Raum bekommt weniger vom gemeinsamen Durchfluss, der kühlere mehr
+            trim = dict(st.get("trim") or {})
+            for r, d in zip(rooms, devs):
+                want = min(ZONE_TRIM_MAX, max(ZONE_TRIM_MIN, 1.0 - ZONE_TRIM_PER_K * (d - mean(devs))))
+                old = trim.get(r, 1.0)
+                if abs(want - old) >= 0.1:
+                    trim[r] = round(old + 0.5 * (want - old), 2)
+            st["trim"] = trim
         curves = {v: self.vcurve(v) for v in valves}
         mins = {v: self.min_pct(v) for v in valves}
         weights = {v: self.weight(v) for v in valves}
@@ -2596,6 +2745,7 @@ class Manager:
             if abs(p - current[v]) >= 0.5:
                 self._send_pct(v, p)
                 self.data["changed"][str(v)] = now.isoformat()
+                self.data["step"][str(v)] = {"d": round(p - current[v]), "t": now.isoformat()}
         u_sent = new_u if not limited else (unit_u([(weights[v], curves[v].u(sent[v])) for v in valves]) or 0.0)
         st.update({"u": round(u_sent, 3), "last": now.isoformat(), "last_dir": direction})
         to = f", damit erwartet {_de(pred, 2)} °C" if mode == "Modell" else ""
@@ -2722,6 +2872,7 @@ class Manager:
                     "base_pct": base_pct.get(v), "effect": None if self.flow(v) is None else round(self.flow(v), 3),
                     "weight": round(self.weight(v), 2), "share": round(self.share(v), 2),
                     "set": self.data["knx_set"].get(str(v)), "points": self.passive_steps(v),
+                    "step": self.data["step"].get(str(v)),
                 }
             )
         rooms = []
@@ -2781,7 +2932,7 @@ class Manager:
             "rooms": rooms,
             "valves": valves,
             "hist_hours": len(self.data["hist"]),
-            "curve_eval": self.data.get("curve_eval") or {},
+            "curve_eval": self.data.get("curve_eval") or {}, "forecast": self.data.get("forecast") or None,
             "leitraum": self.settings.get("leitraum") or "",
             "units": [{"key": u, "name": self.unit_name(u)} for u in self.units()],
             "safety": {"total": round(self.total_share() * 100, 1),

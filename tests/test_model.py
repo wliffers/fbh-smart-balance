@@ -272,3 +272,14 @@ def test_curve_from_operating_points_without_full_flow():
     slow, _ = fallback(22.0, 21.0, 0.0, 0.5, 0.5, 0.12, 0.35)
     fast, _ = fallback(22.0, 21.0, 0.0, 0.5, 0.5, 0.18, 0.35, 1.5)
     assert fast > slow
+
+
+def test_curve_too_low_names_a_number():
+    from custom_components.fbh_smart_balance.control import UnitDay, heating_verdict
+    import inspect
+    fields = list(inspect.signature(UnitDay).parameters)
+    def day(unit, dev, u, t=21.0):
+        vals = {"unit": unit, "name": unit, "dev": dev, "u": u, "t": t}
+        return UnitDay(**{k: vals.get(k, 24.0) for k in fields})
+    res = heating_verdict([day("elw", -0.8, 1.0, 21.2), day("a", 0.0, 0.5), day("b", 0.1, 0.4)], 35.0, 5.0, 0.3)
+    assert res.verdict == "tief" and res.dvl is not None and res.dvl <= -0.5 and "anheben" in res.text

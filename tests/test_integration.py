@@ -680,7 +680,7 @@ async def test_old_protocol_file_gets_the_new_header(hass: HomeAssistant, cfgdir
     await hass.async_block_till_done()
     lines = (folder / "protokoll.csv").read_text(encoding="utf-8").splitlines()
     head = lines[0].split(";")
-    assert head[: len(old_head)] == old_head and head[-1] == "V16_messpunkte" and "V16_mindest" in head and "V16_richtung" in head and "V16_lernstufe" in head and "wp_waermeleistung" in head
+    assert head[: len(old_head)] == old_head and head[-1] == "V16_schritt" and "V16_mindest" in head and "V16_richtung" in head and "V16_lernstufe" in head and "wp_waermeleistung" in head
     assert lines[1] == ";".join(old_row)                               # alte Zeile unverändert
     assert all(len(ln.split(";")) == len(head) for ln in lines[2:])
     body = (await mgr.async_export(None)).decode("utf-8")
@@ -1065,8 +1065,8 @@ async def test_open_zone_is_judged_as_one(hass: HomeAssistant, cfgdir):
     assert not logs(mgr, "Empfehlung")                        # im Mittel passt die Zone
     st = {r["slug"]: r for r in mgr.snapshot()["rooms"]}
     assert st["wohnzimmer"]["status"] == "ok" and st["diele_wohnzimmer"]["status"] == "ok"
-    assert st["wohnzimmer"]["zone"] == "EG offen" and st["wohnzimmer"]["unit"] == "eg_offen"
-    assert "Zone EG offen" in logs(mgr, "Messphase")[-1]["text"] and logs(mgr, "Messphase")[-1]["raum"] == "EG offen"
+    assert st["wohnzimmer"]["zone"] == "Wohnzimmer" and st["wohnzimmer"]["unit"] == "eg_offen"
+    assert "Zone Wohnzimmer" in logs(mgr, "Messphase")[-1]["text"] and logs(mgr, "Messphase")[-1]["raum"] == "Wohnzimmer"
     set_ist(hass, "wohnzimmer", 21.0)
     set_ist(hass, "diele_wohnzimmer", 19.8)                   # Mittel 0,4 K zu warm
     await run(mgr, hass, t, 24 * 60 + 10)
@@ -1290,7 +1290,7 @@ async def test_update_to_060_sets_everything_up(hass: HomeAssistant, cfgdir, has
     snap = mgr.snapshot()
     assert all(r["status"] == "auto" for r in snap["rooms"]) and all(v["knx"] for v in snap["valves"])
     head, data = rows(cfgdir)
-    assert head[-1] == "V16_messpunkte" and data[-1]["wohnzimmer_elw_fenster"] in ("0", "")
+    assert head[-1] == "V16_schritt" and data[-1]["wohnzimmer_elw_fenster"] in ("0", "")
     assert data[-1]["V4_anteil"] == "1,00" and data[-1]["V2_anteil"] == "0,29"
 
 
@@ -1420,3 +1420,123 @@ async def test_new_room_starts_automatic_with_its_wunschtemperatur(hass: HomeAss
     freezer.move_to(t)
     await run(mgr, hass, t, 10, freezer=freezer)
     assert mgr.pct(11) == 49                                                  # 2,22 / 2,3 l/min = 97 % Wirkung
+
+
+async def test_062_short_airing_forecast_step_and_zone_trim(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    from homeassistant.core import SupportsResponse
+    storage_050(hass_storage)
+    d = hass_storage[f"{DOMAIN}_v2"]["data"]
+    d["version"], d["preset_060"] = "0.6.1", True
+    d["settings"]["knx"] = {str(v): e for v, e in KNX_DEFAULT.items()}
+    d["settings"]["excluded"], d["settings"]["safety"] = [], {"min_total": 50, "flow_entity": "", "flow_min": None}
+    d["knx_set"] = {str(v): 30.0 for v in VALVES}
+    d["auto"] = {u: {"on": True, "since": "2026-12-11T05:00:00+00:00", "base": 0.6, "u": 0.6,
+                     "base_t": "2026-12-12T05:00:00+00:00", "acc": [0.0, 0]}
+                 for u in ("eg_offen", "kueche", "schlafzimmer", "badezimmer", "buero_fia", "thea", "diele_og",
+                           "wohnzimmer_elw", "bad_elw")}
+    knx_backend(hass, {e: 30.0 for e in KNX_DEFAULT.values()})
+    door, roof = WINDOWS["wohnzimmer_elw"]
+    hass.states.async_set(door, "off")
+    hass.states.async_set(roof, "off")
+    hass.states.async_set("sensor.solcast_pv_forecast_prognose_morgen", "5.4")
+    t = dt_util.utcnow()
+
+    async def forecast(call):
+        return {"weather.forecast_home": {"forecast": [
+            {"datetime": (t + timedelta(hours=h)).isoformat(), "temperature": 5.0 - h * 0.25} for h in range(0, 48)]}}
+
+    hass.services.async_register("weather", "get_forecasts", forecast, supports_response=SupportsResponse.ONLY)
+    _, mgr = await setup(hass, preset=True)
+    mgr.settings["auto_learn"] = False
+    assert mgr.settings["safety"]["min_total"] == 30                          # Weiche: Grenze gesenkt
+    for r in ROOMS:
+        set_ist(hass, r["slug"], mgr.data["soll"][r["slug"]])
+    set_ist(hass, "diele_wohnzimmer", 23.3)                                   # Zone: Diele viel wärmer als Wohnzimmer
+    set_ist(hass, "wohnzimmer", 21.9)
+    set_ist(hass, "badezimmer", 21.0)                                         # 1 K zu kalt: die Automatik stellt
+    freezer.move_to(t)
+    t = await run(mgr, hass, t, 40, freezer=freezer)
+    # Vorhersage steht im Protokoll, gestellt wird danach nichts
+    fc = mgr.data["forecast"]
+    assert fc["6"] == 3.5 and fc["24"] == -1.0 and fc["min24"] == -1.0
+    head, data = rows(cfgdir)
+    assert head[-1] == "V16_schritt" and data[-1]["prognose_aussen_12h"] == "2,0" and data[-1]["pv_prognose_morgen"] == "5,4"
+    # letzter Schritt je Ventil
+    step = mgr.data["step"]["11"]
+    assert step["d"] > 0 and data[-1]["V11_schritt"] == f"+{step['d']}"
+    assert {v["id"]: v for v in mgr.snapshot()["valves"]}[11]["step"]["d"] == step["d"]
+    # Zone: der wärmere Raum bekommt weniger Anteil
+    trim = mgr.data["auto"]["eg_offen"]["trim"]
+    assert trim["diele_wohnzimmer"] < 1.0 < trim["wohnzimmer"]
+    assert mgr.share(1) < 0.19 and mgr.share(14) > 0.74
+    # Stoßlüften: Fenster 10 min offen, Raum fällt kaum -> nach dem Schließen gleich vorbei
+    hass.states.async_set(roof, "on")
+    t = await run(mgr, hass, t, 10, freezer=freezer)
+    assert mgr.airing("wohnzimmer_elw")
+    set_ist(hass, "wohnzimmer_elw", 21.75)
+    hass.states.async_set(roof, "off")
+    t = await run(mgr, hass, t, 5, freezer=freezer)
+    assert not mgr.airing("wohnzimmer_elw") and any("kurz gelüftet" in e["text"] for e in logs(mgr, "Lüften"))
+    set_ist(hass, "wohnzimmer_elw", 22.0)
+    t = await run(mgr, hass, t, 30, freezer=freezer)
+    # länger offen und deutlich kälter: wartet weiter, bis der Raum wieder warm ist
+    hass.states.async_set(roof, "on")
+    t = await run(mgr, hass, t, 10, freezer=freezer)
+    set_ist(hass, "wohnzimmer_elw", 20.5)
+    t = await run(mgr, hass, t, 10, freezer=freezer)
+    hass.states.async_set(roof, "off")
+    t = await run(mgr, hass, t, 10, freezer=freezer)
+    assert mgr.airing("wohnzimmer_elw")
+
+
+async def test_wunschtemperatur_syncs_with_homematic(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    from custom_components.fbh_smart_balance.const import CLIMATE
+    storage_050(hass_storage)
+    knx_backend(hass, {e: 100.0 for e in KNX_DEFAULT.values()})
+    for e in CLIMATE.values():
+        hass.states.async_set(e, "heat", {"temperature": 21.0})
+    hass.states.async_set("climate.hmip_wohnzimmer_elw", "auto", {"temperature": 20.0})
+    sent = []
+
+    async def set_temperature(call):
+        sent.append((call.data["entity_id"], call.data["temperature"]))
+        hass.states.async_set(call.data["entity_id"], "heat", {"temperature": call.data["temperature"]})
+
+    hass.services.async_register("climate", "set_temperature", set_temperature)
+    _, mgr = await setup(hass, preset=True)
+    mgr.settings["auto_learn"] = False
+    t = dt_util.utcnow()
+    freezer.move_to(t)
+    t = await run(mgr, hass, t, 5, freezer=freezer)
+    await hass.async_block_till_done()
+    # einmalig: die Wunschtemperatur der App steht jetzt an allen Raumreglern (außer ELW)
+    assert hass.states.get(CLIMATE["kueche"]).attributes["temperature"] == 22.0
+    assert hass.states.get(CLIMATE["buero_fia"]).attributes["temperature"] == 19.0
+    assert hass.states.get("climate.hmip_wohnzimmer_elw").attributes["temperature"] == 20.0
+    assert len(sent) == 8
+    # Thermostat -> App
+    hass.states.async_set(CLIMATE["kueche"], "heat", {"temperature": 20.5})
+    await hass.async_block_till_done()
+    assert mgr.data["soll"]["kueche"] == 20.5 and len(sent) == 8          # kein Echo zurück
+    t = await run(mgr, hass, t, 5, freezer=freezer)
+    assert "20,5 °C (am Thermostat)" in logs(mgr, "Soll")[-1]["text"]
+    # App -> Thermostat
+    mgr.set_soll("thea", 21.0)
+    await hass.async_block_till_done()
+    assert hass.states.get(CLIMATE["thea"]).attributes["temperature"] == 21.0 and mgr.data["soll"]["thea"] == 21.0
+    assert len(sent) == 9
+    # Wohnzimmer und Diele Wohnzimmer sind ein Raum: ein Dreh gilt für beide
+    hass.states.async_set(CLIMATE["diele_wohnzimmer"], "heat", {"temperature": 23.0})
+    await hass.async_block_till_done()
+    assert mgr.data["soll"]["wohnzimmer"] == mgr.data["soll"]["diele_wohnzimmer"] == 23.0
+    assert hass.states.get(CLIMATE["wohnzimmer"]).attributes["temperature"] == 23.0 and len(sent) == 10
+    # die ELW bleibt bei der App: ein Dreh am Thermostat ändert nichts
+    hass.states.async_set("climate.hmip_wohnzimmer_elw", "auto", {"temperature": 25.0})
+    await hass.async_block_till_done()
+    assert mgr.data["soll"]["wohnzimmer_elw"] == 22.0
+    # Neustart des Reglers (Wert taucht wieder auf) ist kein Dreh
+    hass.states.async_set(CLIMATE["badezimmer"], "unavailable", {})
+    hass.states.async_set(CLIMATE["badezimmer"], "heat", {"temperature": 18.0})
+    await hass.async_block_till_done()
+    assert mgr.data["soll"]["badezimmer"] == 22.0
+    assert hass.states.get(CLIMATE["badezimmer"]).attributes["temperature"] == 22.0   # die App stellt ihn wieder richtig

@@ -31,6 +31,17 @@ const NAV = {
 const navIcon = (k) => `<svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${NAV[k]}</svg>`;
 const devColor = (d) => (d === null ? "var(--mut)" : d < -TOL ? "var(--cold)" : d > TOL ? "var(--warm)" : "var(--ok)");
 const rlColor = (t) => (t === null || t === undefined ? "var(--mut)" : `hsl(${Math.round(215 - 205 * clamp((t - 21) / 13, 0, 1))} 75% 50%)`);
+const ago = (iso) => {
+  const m = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 60000));
+  return m < 90 ? `${m} min` : `${Math.round(m / 60)} h`;
+};
+// letzter Schritt der Automatik: Richtung, Betrag, Alter
+const stepTag = (v, long = false) => {
+  const st = v.step;
+  if (!st || !st.d) return "";
+  const up = st.d > 0;
+  return `<span class="stp" style="color:${up ? "var(--warm)" : "var(--cold)"}" title="Letzter Schritt">${up ? "▲" : "▼"}${Math.abs(st.d)}${long ? " % vor " + ago(st.t) : ""}</span>`;
+};
 const trendArrow = (t) => (t === null || t === undefined ? "" : t > 0.03 ? "↗" : t < -0.03 ? "↘" : "→");
 
 class FbhBalancePanel extends HTMLElement {
@@ -137,12 +148,41 @@ class FbhBalancePanel extends HTMLElement {
     else if (a === "autolearn") this._call("set_settings", { settings: { auto_learn: el.dataset.on === "1" } });
     else if (a === "total") this._call("set_safety", { safety: { min_total: clamp((d.settings.safety.min_total || 0) + Number(v), 0, 95) } });
     else if (a === "win-save") { const t = s.win[v]; delete s.win[v]; this._call("set_settings", { settings: { windows: { [v]: t } } }); }
+    else if (a === "filter") { s.filter = v; this._render(); }
     else if (a === "range") { s.range = Number(v); this._render(); }
     else if (a === "export") this._download();
     else if (a === "note-save") { const t = s.note; s.note = ""; if (t.trim()) this._call("note", { text: t }); else this._render(); }
   }
 
   // ---------------------------------------------------------------- pieces
+
+  // Ein Raum mit mehreren Fühlern (Zone) wird als ein Raum gezeigt: Mittel der Fühler, alle Ventile
+  _units() {
+    const d = this._s.data;
+    const seen = new Set();
+    const out = [];
+    for (const r of d.rooms) {
+      if (seen.has(r.unit)) continue;
+      seen.add(r.unit);
+      const parts = d.rooms.filter((x) => x.unit === r.unit);
+      if (parts.length === 1) { out.push(r); continue; }
+      const ists = parts.map((x) => x.ist).filter((x) => x !== null && x !== undefined);
+      const trends = parts.map((x) => x.trend).filter((x) => x !== null && x !== undefined);
+      out.push({ ...r, name: r.zone || r.name, parts,
+        valves: parts.flatMap((x) => x.valves),
+        ist: ists.length ? ists.reduce((a, b) => a + b, 0) / ists.length : null,
+        trend: trends.length ? trends.reduce((a, b) => a + b, 0) / trends.length : null,
+        window: parts.some((x) => x.window) ? true : parts.every((x) => x.window === null) ? null : false,
+        airing: parts.some((x) => x.airing), windows: r.windows,
+        limit: parts.every((x) => x.limit === parts[0].limit) ? parts[0].limit : null });
+    }
+    return out;
+  }
+
+  _unitOf(slug) {
+    const r = this._s.data.rooms.find((x) => x.slug === slug) || this._s.data.rooms[0];
+    return this._units().find((u) => u.unit === r.unit);
+  }
 
   _dev(r) { return r.ist === null || r.ist === undefined || r.soll === null || r.soll === undefined ? null : r.ist - r.soll; }
 
@@ -181,9 +221,10 @@ class FbhBalancePanel extends HTMLElement {
   _tiles() {
     const d = this._s.data;
     const ev = d.curve_eval || {};
+    const fc = d.forecast;
     const verdict = ev.verdict === "tief" ? ["▲", "var(--cold)"] : ev.verdict === "hoch" ? ["▼", "var(--warm)"] : ev.verdict === "passt" ? ["✓", "var(--ok)"] : ["·", "var(--mut)"];
     return `<div class="tiles">
-      <div class="tile"><div class="fine">Außen</div><div class="n">${num(d.outdoor)}°</div></div>
+      <div class="tile"><div class="fine">Außen${fc && fc["12"] !== null && fc["12"] !== undefined ? ` · 12 h ${num(fc["12"])}°` : ""}</div><div class="n">${num(d.outdoor)}°</div></div>
       <div class="tile"><div class="fine">Vorlauf <span style="color:${verdict[1]};font-weight:700">${verdict[0]}</span></div><div class="n" style="color:${d.heating ? "var(--ink)" : "var(--mut)"}">${num(d.vl)}°</div></div>
       <div class="tile"><div class="fine">Durchfluss</div><div class="n">${num(d.safety.total, 0)} %</div></div>
     </div>`;
@@ -191,18 +232,18 @@ class FbhBalancePanel extends HTMLElement {
 
   _roomCard(r) {
     const dev = this._dev(r);
-    return `<div class="rc${this._desktop && this._s.room === r.slug ? " sel" : ""}" data-a="room" data-v="${r.slug}" role="button" tabindex="0">
+    return `<div class="rc${this._desktop && this._unitOf(this._s.room).unit === r.unit ? " sel" : ""}" data-a="room" data-v="${r.slug}" role="button" tabindex="0">
       <div class="top"><span class="dot" style="background:${devColor(dev)}"></span>
         <div class="grow"><div class="t">${esc(r.name)}</div></div>
         ${this._icons(r)}
         <div class="ist" style="color:${devColor(dev)}">${num(r.ist)}°</div></div>
-      <div class="top" style="margin-top:6px"><div class="grow fine">${trendArrow(r.trend)} ${r.zone ? esc(r.zone) : ""}</div>${this._stepper(r)}</div>
-      ${r.valves.map((id) => { const v = this._valve(id); return `<div class="mini"><span class="vn">V${id}</span>${this._bar(v)}<span class="pc">${num(v.pct, 0)} %</span><span class="rl" style="color:${rlColor(v.rl)}">${num(v.rl)}°</span></div>`; }).join("")}
+      <div class="top" style="margin-top:6px"><div class="grow fine">${trendArrow(r.trend)} ${r.parts ? r.parts.map((x) => num(x.ist) + "°").join(" · ") : ""}</div>${this._stepper(r)}</div>
+      ${r.valves.map((id) => { const v = this._valve(id); return `<div class="mini"><span class="vn">V${id}</span>${this._bar(v)}<span class="st">${stepTag(v)}</span><span class="pc">${num(v.pct, 0)} %</span><span class="rl" style="color:${rlColor(v.rl)}">${num(v.rl)}°</span></div>`; }).join("")}
     </div>`;
   }
 
   _home() {
-    return `${this._tiles()}<div class="cap">Räume</div><div class="rooms">${this._s.data.rooms.map((r) => this._roomCard(r)).join("")}</div>`;
+    return `${this._tiles()}<div class="cap">Räume</div><div class="rooms">${this._units().map((r) => this._roomCard(r)).join("")}</div>`;
   }
 
   _gauge(r) {
@@ -247,7 +288,7 @@ class FbhBalancePanel extends HTMLElement {
   _valveCard(v) {
     const L = v.learn;
     return `<div class="card">
-      <div class="vhead"><span class="t">V${v.id}</span><span class="sub grow">${esc(v.schild)}</span><span class="val">${num(v.pct, 0)} %</span></div>
+      <div class="vhead"><span class="t">V${v.id}</span><span class="sub grow">${esc(v.schild)}</span>${stepTag(v, true)}<span class="val">${num(v.pct, 0)} %</span></div>
       <div style="margin-top:10px">${this._bar(v, true)}</div>
       <div class="kv">
         <div><div class="n" style="color:${rlColor(v.rl)}">${num(v.rl)}°</div><div class="fine">Rücklauf</div></div>
@@ -264,7 +305,7 @@ class FbhBalancePanel extends HTMLElement {
   _room() {
     const s = this._s;
     const d = s.data;
-    const r = d.rooms.find((x) => x.slug === s.room) || d.rooms[0];
+    const r = this._unitOf(s.room);
     const dev = this._dev(r);
     const a = r.unit_view.auto || {};
     return `${this._desktop ? "" : `<button class="back" data-a="back">${svg(I.back, 18)} Räume</button>`}
@@ -273,7 +314,8 @@ class FbhBalancePanel extends HTMLElement {
         <div class="hero"><div class="temp" style="color:${devColor(dev)}">${num(r.ist)}°</div></div>
         ${this._gauge(r)}
         <div class="setrow"><span class="sub">Wunsch</span>${this._stepper(r)}</div>
-        <div class="setrow"><span class="sub">Automatik${r.zone ? " · " + esc(r.zone) : ""}</span>
+        ${r.parts ? `<div class="line fine" style="margin-top:4px">${r.parts.map((x) => `<span>${esc(x.name)} ${num(x.ist)}°</span>`).join("")}</div>` : ""}
+        <div class="setrow"><span class="sub">Automatik</span>
           <button class="sw${a.on ? " on" : ""}" data-a="auto" data-v="${r.slug}" data-on="${a.on ? 0 : 1}" role="switch" aria-checked="${a.on ? "true" : "false"}" aria-label="Automatik"></button></div>
         ${this._waitLine(r)}
         <div class="winrow"><span class="ico${r.window ? " amb" : ""}">${svg(I.window)}</span>
@@ -287,6 +329,8 @@ class FbhBalancePanel extends HTMLElement {
   _manifold() {
     const d = this._s.data;
     const top = 34, h = 150, H = 250;
+    // drei Punkte je Ventil: gelernte Stufen aus dem Betrieb, alle drei = Kennlinie gelernt
+    const learned = (v) => (v.vcurve && v.vcurve.active.src !== "Annahme" ? 3 : Math.min(2, (v.points || []).length));
     const col = (v, i) => {
       const x = 14 + i * 40, p = v.pct === null || v.pct === undefined ? 0 : clamp(v.pct, 0, 100);
       const fh = (p / 100) * h, by = v.base_pct === null || v.base_pct === undefined ? null : top + h - (clamp(v.base_pct, 0, 100) / 100) * h;
@@ -298,19 +342,20 @@ class FbhBalancePanel extends HTMLElement {
         ${by === null ? "" : `<rect x="${x - 3}" y="${by - 1}" width="32" height="2" fill="var(--ink)"/>`}
         <text x="${x + 13}" y="${top + h + 16}" font-size="11" font-weight="600" text-anchor="middle" fill="var(--ink)">${num(v.pct, 0)}</text>
         <text x="${x + 13}" y="${top + h + 31}" font-size="10" text-anchor="middle" fill="${rlColor(v.rl)}">${num(v.rl)}°</text>
-        <text x="${x + 13}" y="${top + h + 46}" font-size="9" text-anchor="middle" fill="var(--mut)">${v.vcurve && v.vcurve.active.src !== "Annahme" ? "●" : "○"}</text>
+        ${[0, 1, 2].map((i) => `<circle cx="${x + 5 + i * 8}" cy="${top + h + 43}" r="2.6" fill="${learned(v) > i ? "var(--acc)" : "none"}" stroke="${learned(v) > i ? "var(--acc)" : "var(--mut)"}" stroke-width="1"/>`).join("")}
+        ${v.step && v.step.d ? `<text x="${x + 13}" y="${Math.max(top + 10, top + h - fh - 4)}" font-size="9" font-weight="700" text-anchor="middle" fill="${v.step.d > 0 ? "var(--warm)" : "var(--cold)"}">${v.step.d > 0 ? "▲" : "▼"}${Math.abs(v.step.d)}</text>` : ""}
       </g>`;
     };
     const row = (vs) => `<svg class="man" viewBox="0 0 ${vs.length * 40 + 20} ${H}" role="img" aria-label="Verteiler V${vs[0].id} bis V${vs[vs.length - 1].id}">${vs.map(col).join("")}</svg>`;
     const rows = this._desktop ? row(d.valves) : row(d.valves.slice(0, 8)) + row(d.valves.slice(8));
     return `<h2>Verteiler</h2>
       <div class="card">${rows}
-      <div class="line fine"><span>Höhe Stellwert % · Strich Grundstellung · Farbe Rücklauf</span><span class="nw">● gelernt</span></div></div>
+      <div class="line fine"><span>Höhe Stellwert % · Strich Grundstellung · Farbe Rücklauf · ▲▼ letzter Schritt</span><span class="nw">●●● gelernt</span></div></div>
       ${this._devChart()}`;
   }
 
   _devChart() {
-    const rows = this._s.data.rooms.map((r) => {
+    const rows = this._units().map((r) => {
       const dev = this._dev(r);
       if (dev === null) return "";
       const w = clamp(Math.abs(dev) / 1.5, 0, 1) * 50;
@@ -332,7 +377,8 @@ class FbhBalancePanel extends HTMLElement {
       </div>
       <div class="card"><textarea rows="2" data-a="note" placeholder="Notiz" aria-label="Notiz">${esc(s.note)}</textarea>
         <div class="acts"><button class="btn" data-a="note-save">Speichern</button></div></div>
-      <div class="group">${d.log.map((e) => `<div class="entry"><div class="line"><span style="font-weight:600;color:${color(e.typ)}">${esc(e.typ)}${e.raum ? " · " + esc(e.raum) : ""}</span><span class="fine">${time(e.t)}</span></div><div class="sub">${esc(e.text)}</div></div>`).join("")}</div>`;
+      <div class="chips" style="margin:10px 0">${[["", "Alle"], ["Automatik", "Automatik"], ["Lüften", "Lüften"], ["Kennlinie", "Kennlinie"], ["Auffällig", "Auffällig"]].map(([v, l]) => `<button class="chip${(s.filter || "") === v ? " on" : ""}" data-a="filter" data-v="${v}">${l}</button>`).join("")}</div>
+      <div class="group">${d.log.filter((e) => !s.filter || e.typ === s.filter).map((e) => `<div class="entry"><div class="line"><span style="font-weight:600;color:${color(e.typ)}">${esc(e.typ)}${e.raum ? " · " + esc(e.raum) : ""}</span><span class="fine">${time(e.t)}</span></div><div class="sub">${esc(e.text)}</div></div>`).join("")}</div>`;
   }
 
   _settings() {
@@ -344,7 +390,7 @@ class FbhBalancePanel extends HTMLElement {
     const learned = d.valves.filter((v) => v.vcurve && v.vcurve.active.src !== "Annahme").length;
     return `<h2>Mehr</h2>
       <div class="card"><div class="verd"><div class="ar" style="background:${vd[1]}">${vd[0]}</div>
-        <div class="grow"><div class="t">${vd[2]}</div><div class="sub">${leit ? "Leitraum " + esc(leit) : ""}${ev.dvl ? ` · ${num(-ev.dvl)} K` : ""}</div></div></div></div>
+        <div class="grow"><div class="t">${vd[2]}</div><div class="sub">${ev.dvl ? `Vorlauf ${ev.dvl < 0 ? "+" : "−"}${num(Math.abs(ev.dvl))} K · Raumsoll etwa ${ev.dvl < 0 ? "+" : "−"}${num(Math.abs(ev.dvl))}` : ""}${leit ? `${ev.dvl ? " · " : ""}Leitraum ${esc(leit)}` : ""}</div></div></div></div>
       <div class="card">
         <div class="setrow"><div><div class="t">Selbst lernen</div><div class="sub">${learned} von 16 Kennlinien</div></div>
           <button class="sw${on ? " on" : ""}" data-a="autolearn" data-on="${on ? 0 : 1}" role="switch" aria-checked="${on ? "true" : "false"}" aria-label="Selbst lernen"></button></div>
@@ -508,6 +554,8 @@ nav.tabs button.on{background:var(--card);color:var(--ink);font-weight:600;box-s
 .ico.on{background:var(--acc);color:#fff}
 .ico.amb{background:var(--amb);color:#fff}
 .ico.cold{background:var(--cold);color:#fff}
+.stp{font-size:.6875rem;font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums}
+.mini .st{flex:none;width:30px;text-align:right}
 .winrow{display:flex;gap:8px;align-items:center;margin-top:6px}
 .winrow input{flex:1;min-width:0;height:40px;border:1px solid var(--hair);border-radius:10px;background:var(--bg);color:var(--ink);padding:0 10px;font:inherit;font-size:.8125rem}
 .mini{display:flex;align-items:center;gap:8px;margin-top:8px;font-size:.75rem;color:var(--mut);font-variant-numeric:tabular-nums}

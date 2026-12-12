@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "fbh_smart_balance"
-VERSION = "0.6.1"
+VERSION = "0.6.3"
 
 CONF_VL = "vl_entity"
 CONF_OUTDOOR = "outdoor_entity"
@@ -46,6 +46,17 @@ PASSIVE_LEVELS = 3          # so viele Stufen braucht die Kennlinie aus dem Betr
 FAST_DEV_K = 0.5            # so weit daneben und nicht auf dem Weg zum Soll: schneller und größer nachstellen
 FAST_STEP_MIN = 60          # ... nächster Schritt in dieselbe Richtung schon nach so vielen Minuten
 FAST_STEP_FACTOR = 1.5      # ... Schrittweite mal so viel
+AIR_SHORT_K = 0.3           # Stoßlüften: so wenig gefallen = nach dem Schließen gleich wieder regeln
+ZONE_TRIM_PER_K = 0.4       # Zone: je Kelvin wärmer als der Zonenschnitt bekommt ein Raum so viel weniger Anteil
+ZONE_TRIM_MIN = 0.6
+ZONE_TRIM_MAX = 1.4
+BASE_DAY_MAX_FAR = 0.20     # Grundstellung: so viel je Tag, wenn die Automatik dauerhaft weit daneben korrigiert
+BASE_FAR = 0.20
+SAFETY_MIN_TOTAL = 30       # mit hydraulischer Weiche hat die Wärmepumpe ihren eigenen Durchfluss
+WEATHER_ENTITY = "weather.forecast_home"
+FORECAST_HOURS = (3, 6, 12, 24)
+PV_FORECAST = [("pv_prognose_heute", "sensor.solcast_pv_forecast_prognose_heute"),
+               ("pv_prognose_morgen", "sensor.solcast_pv_forecast_prognose_morgen")]
 FOREIGN_MIN_PCT = 5.0       # fremdbeheizte Räume dürfen bis hierher schließen (kein Dauerdurchfluss)
 PASSIVE_SETTLE_MIN = 45     # Lernen im Betrieb: so lange muss ein Stellwert stehen, bevor seine Messwerte zählen
 PASSIVE_MIN_N = 6           # ... und so viele ruhige Messungen braucht eine Stufe
@@ -190,10 +201,23 @@ ROOM_DESIGN: dict[str, dict] = {
 
 # Räume ohne Wand dazwischen: werden als eine Einheit bewertet und geregelt
 ZONES: dict[str, dict] = {
-    "eg_offen": {"name": "EG offen", "rooms": ["wohnzimmer", "diele_wohnzimmer"],
+    "eg_offen": {"name": "Wohnzimmer", "rooms": ["wohnzimmer", "diele_wohnzimmer"],
                  "reserve": 2.08, "text": "Wohnzimmer, Diele und Essen sind offen zueinander"},
 }
 ZONE_OF: dict[str, str] = {slug: key for key, z in ZONES.items() for slug in z["rooms"]}
+
+# Homematic-Raumregler je Raum: die Wunschtemperatur gilt in beide Richtungen. Die ELW fehlt mit Absicht,
+# dort bleibt die Wunschtemperatur der App (immer 22 °C), ein Dreh am Thermostat ändert nichts.
+CLIMATE: dict[str, str] = {
+    "wohnzimmer": "climate.hmip_wohnzimmer",
+    "diele_wohnzimmer": "climate.hmip_diele_wohnzimmer",
+    "kueche": "climate.hmip_kuche",
+    "schlafzimmer": "climate.hmip_schlafzimmer",
+    "badezimmer": "climate.hmip_badezimmer",
+    "buero_fia": "climate.hmip_buro_fia",
+    "thea": "climate.hmip_katzenwohnzimmer",
+    "diele_og": "climate.hmip_diele",
+}
 
 # Feuchte, wo der Name nicht zum Temperatursensor passt
 HUMIDITY: dict[str, str] = {

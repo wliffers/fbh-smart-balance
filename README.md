@@ -113,6 +113,31 @@ Alle 16 Kreise haben einen KNX-Stellantrieb. Es gibt nichts mehr einzustellen:
 - **Fensterkontakte** je Raum eintragbar (Raum öffnen, Feld mit dem Fenster-Zeichen).
 - **Export:** `V<n>_kennpunkte` (Stellwert:Wirkung) und `V<n>_messpunkte` (Stellwert:Rücklauf:Spreizung:Anzahl).
 
+## Feinschliff (ab 0.6.2)
+
+- **Stoßlüften:** Fällt der Raum bei offenem Fensterkontakt um weniger als 0,3 K, regelt die Automatik gleich nach
+  dem Schließen wieder. Fällt er stärker, wartet sie wie bisher, bis er wieder warm ist.
+- **Letzter Schritt:** Je Ventil ein Pfeil mit Betrag (▲ mehr, ▼ weniger) bei Raum, Ventil und im Verteiler.
+- **Zone:** Der wärmere Raum einer Zone bekommt weniger vom gemeinsamen Durchfluss, der kühlere mehr.
+- **Grundstellung:** bis 20 % je Tag, wenn die Automatik dauerhaft mehr als 20 % daneben korrigiert.
+- **Mindest-Durchfluss 30 %** (vorher 50 %): die Wärmepumpe hat hinter der hydraulischen Weiche ihren eigenen Durchfluss.
+- **Wettervorhersage:** Außentemperatur in 3, 6, 12 und 24 h aus `weather.forecast_home` und PV-Prognose heute und
+  morgen aus Solcast stehen im Export. Gestellt wird danach noch nichts.
+- **Verteiler:** drei Punkte je Ventil für den Lernfortschritt. **Heizkurve:** Vorschlag mit Zahl.
+  **Protokoll:** Filter nach Art.
+- **Export:** `prognose_aussen_…`, `pv_prognose_heute`, `pv_prognose_morgen`, `V<n>_schritt`.
+
+## Homematic-Raumregler (ab 0.6.3)
+
+- **Wunschtemperatur in beide Richtungen:** Ein Dreh am Wandthermostat oder in der Homematic-App gilt sofort in
+  FBH Balance, + und − in FBH Balance stellen den Homematic-Regler. Es gilt immer die letzte Änderung.
+  Fest hinterlegt: Wohnzimmer, Diele Wohnzimmer, Küche, Schlafzimmer, Badezimmer, Büro Fia, Thea, Diele OG.
+- **ELW ausgenommen:** Wohnzimmer ELW und Bad ELW behalten die Wunschtemperatur der App.
+- **Beim ersten Start** bekommen die Regler einmal die Werte der App. Taucht ein Regler nach einem Neustart mit
+  einem anderen Wert auf, stellt die App ihn zurück.
+- **Wohnzimmer und Diele Wohnzimmer sind ein Raum:** eine Karte „Wohnzimmer“ mit allen fünf Ventilen, eine
+  Wunschtemperatur für beide Fühler.
+
 ## Installation (HACS)
 
 1. HACS → ⋮ → **Benutzerdefinierte Repositories** → URL dieses Repos, Typ **Integration** → Hinzufügen.
