@@ -138,6 +138,24 @@ Alle 16 Kreise haben einen KNX-Stellantrieb. Es gibt nichts mehr einzustellen:
 - **Wohnzimmer und Diele Wohnzimmer sind ein Raum:** eine Karte „Wohnzimmer“ mit allen fünf Ventilen, eine
   Wunschtemperatur für beide Fühler.
 
+## Ruhigere Regelung und Datengrundlage (ab 0.6.4)
+
+- **Totband fürs Stellen:** gemessen und geloggt wird ab 0,1 K, gestellt erst ab 0,3 K. Das beruhigt die
+  Regelung und schont die thermischen Antriebe.
+- **Überschwingen dämpfen:** Läuft ein Raum schon Richtung Soll, wartet die Automatik die Reaktion ab, statt
+  nachzulegen. Die Projektion über 3 h bremst vor dem Soll.
+- **Weniger, größere Schritte:** Änderungen unter 3 % werden nicht gefahren.
+- **Grundstellung früher nachziehen:** Hängt die Korrektur dauerhaft am Anschlag (wie die Küche bei −48 %),
+  passt die App die Grundstellung schon nach 6 h an statt erst nach 24 h.
+- **Lüften am Mittelwert:** Bei einem Raum mit zwei Fühlern (Wohnzimmer) zählt das Mittel. Ein Sprung an nur
+  einem Fühler löst kein Lüften mehr aus.
+- **Lüften von Hand beenden:** Tipp aufs Lüften-Zeichen → Rückfrage → beenden.
+- **Verbindung:** kurze Aussetzer werden still behandelt, Hinweis „keine Verbindung“ erst nach über 2 min;
+  echte Fehler als lesbarer Text statt „[object Object]“.
+- **Tageskennzahl je Raum:** eine Zeile pro Tag im Protokoll (mittlere Abweichung, Zahl der Schritte, Vorlauf).
+- **Datengrundlage:** Sonnen-Azimut, PV NordOst und PV SüdWest werden zusätzlich mitgeschrieben (für die
+  späteren Raummodelle mit Sonne und Wetter).
+
 ## Installation (HACS)
 
 1. HACS → ⋮ → **Benutzerdefinierte Repositories** → URL dieses Repos, Typ **Integration** → Hinzufügen.

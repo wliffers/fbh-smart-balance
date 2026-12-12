@@ -31,7 +31,9 @@ from .const import (
     CLIMATE,
     BASE_DAY_MAX_FAR,
     BASE_FAR,
+    BASE_INTERVAL_FAST_H,
     BASE_INTERVAL_H,
+    BASE_SAT_FRAC,
     BASE_MIN_CHECKS,
     CLOSE_SEED,
     CONF_HEATING,
@@ -52,6 +54,7 @@ from .const import (
     EVENT_HEADER,
     EXTRA_SENSORS,
     EXTRA_SENSORS_2,
+    EXTRA_SENSORS_3,
     FILE_DIR,
     FILE_LOG,
     FINE_DEG,
@@ -60,6 +63,8 @@ from .const import (
     FAST_STEP_FACTOR,
     FAST_STEP_MIN,
     FOREIGN_MIN_PCT,
+    MIN_STEP_PCT,
+    OVERSHOOT_LOOK_H,
     FORECAST_HOURS,
     HUMIDITY,
     KNX_DEFAULT,
@@ -699,6 +704,7 @@ class Manager:
         head += [name for name, _ in PV_FORECAST]
         for v in VALVES:
             head += [f"V{v}_schritt"]
+        head += [name for name, _, _ in EXTRA_SENSORS_3]
         return head
 
     def _snapshot_cols(self) -> list[str]:
@@ -773,6 +779,7 @@ class Manager:
         for v in VALVES:
             step = self.data["step"].get(str(v)) or {}
             row += ["" if not step else f"{step['d']:+d}"]
+        row += [_de(self._num(entity), digits) for _, entity, digits in EXTRA_SENSORS_3]
         return row
 
     def log(self, typ: str, slug: str | None, text: str, valve: int | None = None,
@@ -2037,13 +2044,46 @@ class Manager:
         self._reset_phase(slug)
         self._decide(slug, soll, recent, bias, "Messphase")
 
+    def _air_group(self, slug: str) -> list[str]:
+        """A room with two sensors (zone) is watched as one: airing on its mean, not on a single sensor."""
+        if self.data.get("preset_060") and slug in ZONE_OF:
+            return list(ZONES[ZONE_OF[slug]]["rooms"])
+        return [slug]
+
+    def _air_ist(self, slug: str, sample: dict[str, Any] | None = None) -> float | None:
+        vals = []
+        for r in self._air_group(slug):
+            x = sample["ist"].get(r) if sample is not None else self.ist(r)
+            if x is not None:
+                vals.append(x)
+        return mean(vals) if vals else None
+
+    def end_airing(self, slug: str) -> None:
+        """End an airing pause by hand (the room's values count again right away)."""
+        group = self._air_group(slug)
+        if not any(r in self.data["air"] for r in group):
+            return
+        for r in group:
+            self.data["air"].pop(r, None)
+            self.data["win"].pop(r, None)
+        self.log("Lüften", group[0], "Lüften von Hand beendet. Die Automatik regelt wieder.")
+        self._save()
+
     def _watch_air(self, slug: str, now: datetime) -> None:
         """Airing: a window contact that is open, or a fast drop of the room temperature. Such samples do not count.
 
         It is over when the room is back within AIR_RECOVER_K of the temperature before, at the latest
         AIR_MAX_HOURS after the window was closed (or after the drop, for rooms without a contact).
         """
-        ist = self.ist(slug)
+        group = self._air_group(slug)
+        if slug != group[0]:
+            lead = group[0]                 # Zone: nur am ersten Raum rechnen, die anderen spiegeln den Zustand
+            if lead in self.data["air"]:
+                self.data["air"][slug] = self.data["air"][lead]
+            else:
+                self.data["air"].pop(slug, None)
+            return
+        ist = self._air_ist(slug)
         air = self.data["air"]
         win = self.data["win"]
         cur = air.get(slug)
@@ -2084,7 +2124,7 @@ class Manager:
                 self.log("Lüften", slug, f"Lüften vorbei nach {total:.0f} min: {why}.")
             return
         since = now - timedelta(minutes=AIR_WINDOW_MIN)
-        before = [s["ist"].get(slug) for s in self._buffer if since <= s["t"] < now]
+        before = [self._air_ist(slug, s) for s in self._buffer if since <= s["t"] < now]
         before = [x for x in before if x is not None]
         if long_open:
             vals = before + ([ist] if ist is not None else [])
@@ -2296,6 +2336,7 @@ class Manager:
         self._passive_tick(now)
         self._probe_tick(now)
         self._hist_add(now, heating, vl)
+        self._day_tick(now, heating, vl)
         self._auto_tick(now)
         self._process_checks(now)
         self._measure_states(now)
@@ -2565,20 +2606,67 @@ class Manager:
             if unit in units and (self.data["auto"].get(unit) or {}).get("on"):
                 self._auto_unit(unit, now)
 
+    def _day_tick(self, now: datetime, heating: bool, vl: float | None) -> None:
+        """One daily line per unit: mean deviation, number of steps, mean flow temperature. Makes two days comparable."""
+        day = self.data.setdefault("day", {})
+        today = dt_util.as_local(now).strftime("%Y-%m-%d")
+        if day.get("date") not in (None, today):
+            self._day_flush(day.get("date"))
+            for k in list(day):
+                if k != "date":
+                    day[k] = {"dev": 0.0, "n": 0, "vl": 0.0, "vln": 0, "steps": 0}
+        day["date"] = today
+        if not heating:
+            return
+        for unit in self.units():
+            st = self.data["auto"].get(unit) or {}
+            if not st.get("on"):
+                continue
+            devs = []
+            for r in self.unit_rooms(unit):
+                ist, soll = self.ist(r), self.data["soll"].get(r)
+                if ist is not None and soll is not None and not self.airing(r) and not self.paused(r):
+                    devs.append(ist - float(soll))
+            if not devs:
+                continue
+            d = day.setdefault(unit, {"dev": 0.0, "n": 0, "vl": 0.0, "vln": 0, "steps": 0})
+            d["dev"] += mean(devs)
+            d["n"] += 1
+            if vl is not None:
+                d["vl"] += vl
+                d["vln"] += 1
+
+    def _day_flush(self, date: str | None) -> None:
+        day = self.data.get("day") or {}
+        for unit in self.units():
+            d = day.get(unit)
+            if not d or d.get("n", 0) < 10:
+                continue
+            vlm = d["vl"] / d["vln"] if d.get("vln") else None
+            self.log("Kennzahl", unit,
+                     f"Tag {date}: im Mittel {d['dev'] / d['n']:+.2f} K vom Soll".replace(".", ",")
+                     + f", {d.get('steps', 0)} Schritte"
+                     + (f", Vorlauf im Mittel {_de(vlm)} °C" if vlm is not None else "") + ".")
+
     def _adapt_base(self, unit: str, st: dict[str, Any], now: datetime) -> None:
         """Base position: at most once a day, a small step towards the mean of what the automatic really needed."""
         t = dt_util.parse_datetime(st.get("base_t") or "") or now
-        if now - t < timedelta(hours=BASE_INTERVAL_H) - timedelta(minutes=1):
-            return
         acc = st.get("acc") or [0.0, 0]
-        if acc[1] < BASE_MIN_CHECKS:
+        if acc[1] < 1:
+            return
+        sat = acc[2] / acc[1] if len(acc) > 2 and acc[1] else 0.0
+        pinned = self.data.get("preset_060") and sat >= BASE_SAT_FRAC and acc[1] >= BASE_MIN_CHECKS // 2
+        interval = BASE_INTERVAL_FAST_H if pinned else BASE_INTERVAL_H
+        if now - t < timedelta(hours=interval) - timedelta(minutes=1):
+            return
+        if acc[1] < BASE_MIN_CHECKS and not pinned:
             return
         avg = acc[0] / acc[1]
         old = float(st["base"])
         limit = BASE_DAY_MAX_FAR if self.data.get("preset_060") and abs(avg - old) > BASE_FAR else BASE_DAY_MAX
         delta = max(-limit, min(limit, avg - old))
         hours = acc[1] * AUTO_CHECK_MIN / 60
-        st["base_t"], st["acc"] = now.isoformat(), [0.0, 0]
+        st["base_t"], st["acc"] = now.isoformat(), [0.0, 0, 0]
         if abs(delta) < 0.01:
             self.log("Automatik", unit, f"Grundstellung bleibt {self._base_txt(unit, old)}: im Mittel der letzten "
                                         f"{hours:.0f} h Heizbetrieb lag die Wirkung bei {avg * 100:.0f} %.")
@@ -2672,6 +2760,10 @@ class Manager:
         acc[0] += u_now
         acc[1] += 1
         lim = self.limits(unit)
+        if len(acc) < 3:
+            acc.append(0)
+        if lim["corr"] > 0 and abs(u_now - base) >= 0.95 * lim["corr"]:
+            acc[2] += 1                 # Korrektur hängt am Anschlag: Grundstellung darf früher nachziehen
         model = Model.from_dict(self.data["models"].get(unit))
         vl, out = self.vl(), self.outdoor()
         pv = (self._num(self.settings.get("pv_entity") or None) or 0.0) / 1000.0
@@ -2683,7 +2775,7 @@ class Manager:
             by_t = {int(h["t"]): h for h in self._unit_rows(unit)[-(model.tau + 2):]}
             u_past = [((by_t.get(hour - k) or {}).get("u") or {}).get(unit, u_now) for k in range(model.tau, 0, -1)]
             new_u, pred, keep = choose(model, soll, ist, u_past, u_now, base, eff, vl, out, pv,
-                                       lim["max_du"], lim["corr"])
+                                       lim["max_du"], lim["corr"], act_band=float(self.settings["tolerance"]))
             mode, gap = "Modell", max(30, model.tau * 30)
             reason = (f"Raum {_de(ist, 2)} °C{where}, Soll {_de(soll)} °C. Prognose in {model.tau + 3} h: "
                       f"{_de(keep, 2)} °C bei {now_txt}")
@@ -2693,7 +2785,9 @@ class Manager:
             gain = FAST_STEP_FACTOR if far else 1.0
             # deutlich daneben: auch weiter von der Grundstellung weg, sonst bleibt ein kalter Raum halb offen hängen
             new_u, e = fallback(soll, ist, trend, u_now, base, lim["max_du"] * gain,
-                                min(1.0, lim["corr"] * 2) if far else lim["corr"], gain)
+                                min(1.0, lim["corr"] * 2) if far else lim["corr"], gain,
+                                act_band=FALLBACK_MIN_K if far else float(self.settings["tolerance"]),
+                                look_h=OVERSHOOT_LOOK_H)
             pred = keep = soll + e
             mode, gap = "Trend", TREND_OTHER_DIR_MIN
             reason = (f"Raum {_de(ist, 2)} °C{where}, Soll {_de(soll)} °C, Trend "
@@ -2701,6 +2795,10 @@ class Manager:
         st.update({"mode": mode, "ist": round(ist, 2), "pred": round(pred, 2), "keep": round(keep, 2),
                    "pct": round(mean(current.values()), 1)})
         pcts = plan_pcts(new_u, curves, mins, current, shares, weights)
+        # kleine Änderungen nicht fahren: schont die Antriebe (ein Ventil am Mindest-/Maximalwert darf dorthin)
+        for v in valves:
+            if abs(pcts[v] - current[v]) < MIN_STEP_PCT and not (pcts[v] <= mins[v] + 0.1 or pcts[v] >= 99.9):
+                pcts[v] = current[v]
         if all(abs(pcts[v] - current[v]) < 0.5 for v in valves):
             tol = float(self.settings["tolerance"])
             if keep > soll + tol and all(current[v] <= mins[v] + 0.5 for v in valves):
@@ -2741,6 +2839,7 @@ class Manager:
             sent[v] = p
         if all(abs(sent[v] - current[v]) < 0.5 for v in valves):
             return wait(f"{reason}. Sicherheitsgrenze: {'; '.join(limited)}.")
+        self.data.setdefault("day", {}).setdefault(unit, {"dev": 0.0, "n": 0, "vl": 0.0, "steps": 0})["steps"] += 1
         for v, p in sent.items():
             if abs(p - current[v]) >= 0.5:
                 self._send_pct(v, p)

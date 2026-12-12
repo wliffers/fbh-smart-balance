@@ -94,13 +94,29 @@ class FbhBalancePanel extends HTMLElement {
     return (this.clientWidth || window.innerWidth) >= 900;
   }
 
+  _errText(e) {
+    if (!e) return "Unbekannter Fehler";
+    if (typeof e === "string") return e;
+    if (e.message) return e.message;
+    if (e.error && e.error.message) return e.error.message;
+    if (e.code) return `Fehler (${e.code})`;
+    try { return JSON.stringify(e); } catch (x) { return "Unbekannter Fehler"; }
+  }
+
   async _call(type, extra = {}) {
     if (!this._hass) return;
     try {
       this._s.data = await this._hass.callWS({ type: `${DOMAIN}/${type}`, ...extra });
       this._s.error = "";
+      this._s.offline = false;
+      this._lastOk = Date.now();
     } catch (e) {
-      this._s.error = e && e.message ? e.message : String(e);
+      if (type === "state") {
+        // nur Abfragen: kurze Aussetzer still, Hinweis erst nach über 2 min ohne Daten
+        this._s.offline = this._lastOk ? Date.now() - this._lastOk > 120000 : false;
+      } else {
+        this._s.error = this._errText(e);   // echte Aktion: Grund lesbar zeigen
+      }
     }
     this._render();
   }
@@ -149,6 +165,9 @@ class FbhBalancePanel extends HTMLElement {
     else if (a === "total") this._call("set_safety", { safety: { min_total: clamp((d.settings.safety.min_total || 0) + Number(v), 0, 95) } });
     else if (a === "win-save") { const t = s.win[v]; delete s.win[v]; this._call("set_settings", { settings: { windows: { [v]: t } } }); }
     else if (a === "filter") { s.filter = v; this._render(); }
+    else if (a === "air-ask") { s.confirm = { slug: v, name: el.dataset.n }; this._render(); }
+    else if (a === "air-no") { s.confirm = null; this._render(); }
+    else if (a === "air-yes") { s.confirm = null; this._call("end_air", { room: v }); }
     else if (a === "range") { s.range = Number(v); this._render(); }
     else if (a === "export") this._download();
     else if (a === "note-save") { const t = s.note; s.note = ""; if (t.trim()) this._call("note", { text: t }); else this._render(); }
@@ -203,7 +222,7 @@ class FbhBalancePanel extends HTMLElement {
   _icons(r) {
     const learn = r.valves.some((id) => this._valve(id).learn);
     return `${r.window ? `<span class="ico amb" title="Fenster offen">${svg(I.window)}</span>` : ""}
-      ${r.airing && !r.window ? `<span class="ico amb" title="Lüften">${svg(I.air)}</span>` : ""}
+      ${r.airing ? `<button class="ico amb" data-a="air-ask" data-v="${r.slug}" data-n="${esc(r.name)}" title="Lüften — tippen zum Beenden">${svg(r.window ? I.window : I.air)}</button>` : ""}
       ${learn || (r.wait && r.wait.kind === "probe") ? `<span class="ico on" title="Lernt">${svg(I.learn)}</span>` : ""}
       ${r.limit === "cold" ? `<span class="ico cold" title="Ventile voll offen, Raum zu kalt">${svg(I.max)}</span>` : ""}
       ${r.limit === "warm" ? `<span class="ico amb" title="Ventile am Mindestwert, Raum zu warm">${svg(I.min)}</span>` : ""}
@@ -411,7 +430,13 @@ class FbhBalancePanel extends HTMLElement {
     const header = `<header>
       ${this._narrow ? "<ha-menu-button></ha-menu-button>" : ""}
       <div class="grow"><div class="fine">Südwall 84</div><h1>FBH Balance</h1></div>${toggle}</header>`;
-    const err = s.error ? `<div class="err">${esc(s.error)}</div>` : "";
+    const err = s.error ? `<div class="err">${esc(s.error)}</div>`
+      : s.offline ? `<div class="err off">Keine Verbindung — Werte sind nicht aktuell.</div>` : "";
+    const dialog = s.confirm ? `<div class="scrim" data-a="air-no"><div class="dlg" role="dialog" aria-modal="true">
+        <div class="t">Lüften beenden?</div>
+        <div class="sub">${esc(s.confirm.name)}: die Automatik regelt danach sofort wieder.</div>
+        <div class="acts"><button class="btn" data-a="air-no">Abbrechen</button><button class="btn pri" data-a="air-yes" data-v="${s.confirm.slug}">Ja, beenden</button></div>
+      </div></div>` : "";
     let body = "";
     if (!d) {
       body = `<div class="pad">${err || "Lädt …"}</div>`;
@@ -432,7 +457,7 @@ class FbhBalancePanel extends HTMLElement {
     }
     const scrollY = root.querySelector(".scroll")?.scrollTop || 0;
     const focus = root.activeElement && root.activeElement.dataset && root.activeElement.dataset.a === "note";
-    root.innerHTML = `<style>${CSS}</style><div class="wrap">${header}<div class="scroll">${body}</div></div>`;
+    root.innerHTML = `<style>${CSS}</style><div class="wrap">${header}<div class="scroll">${body}</div>${dialog}</div>`;
     const sc = root.querySelector(".scroll");
     if (sc) sc.scrollTop = scrollY;
     const mb = root.querySelector("ha-menu-button");
@@ -554,6 +579,13 @@ nav.tabs button.on{background:var(--card);color:var(--ink);font-weight:600;box-s
 .ico.on{background:var(--acc);color:#fff}
 .ico.amb{background:var(--amb);color:#fff}
 .ico.cold{background:var(--cold);color:#fff}
+button.ico{border:0;padding:0;cursor:pointer}
+.err.off{background:var(--chip);color:var(--mut)}
+.scrim{position:fixed;inset:0;background:rgba(0,0,0,.4);display:flex;align-items:center;justify-content:center;padding:24px;z-index:50}
+.dlg{background:var(--card);border-radius:18px;padding:18px;max-width:340px;width:100%;box-shadow:0 10px 40px rgba(0,0,0,.3)}
+.dlg .t{font-weight:600;font-size:1.0625rem}
+.dlg .sub{color:var(--mut);margin-top:6px;font-size:.875rem}
+.dlg .acts{display:flex;gap:8px;justify-content:flex-end;margin-top:16px}
 .stp{font-size:.6875rem;font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums}
 .mini .st{flex:none;width:30px;text-align:right}
 .winrow{display:flex;gap:8px;align-items:center;margin-top:6px}

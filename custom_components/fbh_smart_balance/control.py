@@ -490,14 +490,14 @@ def _band(u_now: float, base: float, max_du: float, corr: float) -> tuple[float,
 
 def choose(model: Model, soll: float, t_now: float, u_past: list[float], u_now: float, base: float,
            eff: Callable[[float], float], vl: float, out: float, pv: float, max_du: float,
-           corr: float) -> tuple[float, float, float]:
+           corr: float, act_band: float = DEADBAND_K) -> tuple[float, float, float]:
     """Best requested effect for the forecast: (effect, forecast with it, forecast if nothing changes).
 
     eff maps a requested effect to what the valves really deliver (minimum percent, curve plateaus).
     The cost has three parts: distance to soll, size of the change, distance to the base position.
     """
     keep = predict(model, t_now, u_past, eff(u_now), vl, out, pv)
-    if abs(keep - soll) <= DEADBAND_K:
+    if abs(keep - soll) <= max(DEADBAND_K, act_band):
         return u_now, keep, keep
     lo, hi = _band(u_now, base, max_du, corr)
     best = (u_now, keep, (keep - soll) ** 2 + BASE_COST_U * (u_now - base) ** 2)
@@ -513,10 +513,20 @@ def choose(model: Model, soll: float, t_now: float, u_past: list[float], u_now: 
 
 
 def fallback(soll: float, t_now: float, trend: float | None, u_now: float, base: float, max_du: float,
-             corr: float, gain: float = 1.0) -> tuple[float, float]:
-    """Without a model: step proportional to where the room is heading. Returns (effect, expected deviation)."""
-    e = t_now - soll + (trend or 0.0) * FALLBACK_LOOK_H
-    if abs(e) < FALLBACK_MIN_K:
+             corr: float, gain: float = 1.0, act_band: float = FALLBACK_MIN_K,
+             look_h: float = FALLBACK_LOOK_H) -> tuple[float, float]:
+    """Without a model: step proportional to where the room is heading. Returns (effect, projected deviation).
+
+    The projection over look_h brakes before the Soll: a room already moving home gets a small projected
+    deviation and no (or only a small) step, so the slow floor heating does not overshoot. Acting only starts
+    once the projected deviation leaves the act band; measuring and logging stay at full resolution.
+    """
+    now_e = t_now - soll
+    e = now_e + (trend or 0.0) * look_h
+    # schießt der Trend übers Ziel (Projektion hat anderes Vorzeichen als jetzt), nicht dagegen stellen
+    if now_e * e < 0:
+        return u_now, e
+    if abs(e) < act_band:
         return u_now, e
     lo, hi = _band(u_now, base, max_du, corr)
     step = -FALLBACK_GAIN_U * e * gain

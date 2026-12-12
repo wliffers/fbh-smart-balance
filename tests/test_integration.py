@@ -680,7 +680,7 @@ async def test_old_protocol_file_gets_the_new_header(hass: HomeAssistant, cfgdir
     await hass.async_block_till_done()
     lines = (folder / "protokoll.csv").read_text(encoding="utf-8").splitlines()
     head = lines[0].split(";")
-    assert head[: len(old_head)] == old_head and head[-1] == "V16_schritt" and "V16_mindest" in head and "V16_richtung" in head and "V16_lernstufe" in head and "wp_waermeleistung" in head
+    assert head[: len(old_head)] == old_head and head[-1] == "pv_sudwest" and "V16_schritt" in head and "V16_mindest" in head and "V16_richtung" in head and "V16_lernstufe" in head and "wp_waermeleistung" in head
     assert lines[1] == ";".join(old_row)                               # alte Zeile unverändert
     assert all(len(ln.split(";")) == len(head) for ln in lines[2:])
     body = (await mgr.async_export(None)).decode("utf-8")
@@ -1290,7 +1290,7 @@ async def test_update_to_060_sets_everything_up(hass: HomeAssistant, cfgdir, has
     snap = mgr.snapshot()
     assert all(r["status"] == "auto" for r in snap["rooms"]) and all(v["knx"] for v in snap["valves"])
     head, data = rows(cfgdir)
-    assert head[-1] == "V16_schritt" and data[-1]["wohnzimmer_elw_fenster"] in ("0", "")
+    assert head[-1] == "pv_sudwest" and "V16_schritt" in head and data[-1]["wohnzimmer_elw_fenster"] in ("0", "")
     assert data[-1]["V4_anteil"] == "1,00" and data[-1]["V2_anteil"] == "0,29"
 
 
@@ -1460,7 +1460,7 @@ async def test_062_short_airing_forecast_step_and_zone_trim(hass: HomeAssistant,
     fc = mgr.data["forecast"]
     assert fc["6"] == 3.5 and fc["24"] == -1.0 and fc["min24"] == -1.0
     head, data = rows(cfgdir)
-    assert head[-1] == "V16_schritt" and data[-1]["prognose_aussen_12h"] == "2,0" and data[-1]["pv_prognose_morgen"] == "5,4"
+    assert head[-1] == "pv_sudwest" and "V16_schritt" in head and data[-1]["prognose_aussen_12h"] == "2,0" and data[-1]["pv_prognose_morgen"] == "5,4"
     # letzter Schritt je Ventil
     step = mgr.data["step"]["11"]
     assert step["d"] > 0 and data[-1]["V11_schritt"] == f"+{step['d']}"
@@ -1540,3 +1540,58 @@ async def test_wunschtemperatur_syncs_with_homematic(hass: HomeAssistant, cfgdir
     await hass.async_block_till_done()
     assert mgr.data["soll"]["badezimmer"] == 22.0
     assert hass.states.get(CLIMATE["badezimmer"]).attributes["temperature"] == 22.0   # die App stellt ihn wieder richtig
+
+
+async def test_064_zone_airing_endair_minstep_and_day_metric(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    storage_050(hass_storage)
+    d = hass_storage[f"{DOMAIN}_v2"]["data"]
+    d["version"], d["preset_060"] = "0.6.3", True
+    d["settings"]["knx"] = {str(v): e for v, e in KNX_DEFAULT.items()}
+    d["settings"]["excluded"] = []
+    d["knx_set"] = {str(v): 30.0 for v in VALVES}
+    knx_backend(hass, {e: 30.0 for e in KNX_DEFAULT.values()})
+    for e, slug in [("climate.hmip_wohnzimmer", "wohnzimmer"), ("climate.hmip_diele_wohnzimmer", "diele_wohnzimmer")]:
+        hass.states.async_set(e, "heat", {"temperature": 22.0})
+    hass.services.async_register("climate", "set_temperature", lambda c: None)
+    _, mgr = await setup(hass, preset=True)
+    mgr.settings["auto_learn"] = False
+    for r in ROOMS:
+        set_ist(hass, r["slug"], mgr.data["soll"][r["slug"]])
+    set_ist(hass, "wohnzimmer", 22.0)
+    set_ist(hass, "diele_wohnzimmer", 22.0)
+    t = dt_util.utcnow()
+    freezer.move_to(t)
+    t = await run(mgr, hass, t, 30, freezer=freezer)
+    # nur ein Fühler der Zone fällt: das Mittel fällt halb so stark -> kein Lüften
+    set_ist(hass, "diele_wohnzimmer", 21.2)
+    t = await run(mgr, hass, t, 10, freezer=freezer)
+    assert not mgr.airing("wohnzimmer") and not mgr.airing("diele_wohnzimmer")
+    # beide Fühler fallen: Lüften, an beiden Räumen der Zone
+    set_ist(hass, "wohnzimmer", 20.5)
+    set_ist(hass, "diele_wohnzimmer", 20.3)
+    t = await run(mgr, hass, t, 10, freezer=freezer)
+    assert mgr.airing("wohnzimmer") and mgr.airing("diele_wohnzimmer")
+    # von Hand beenden
+    mgr.end_airing("diele_wohnzimmer")
+    assert not mgr.airing("wohnzimmer") and not mgr.airing("diele_wohnzimmer")
+    assert "von Hand beendet" in logs(mgr, "Lüften")[-1]["text"]
+
+
+async def test_064_min_step_skips_tiny_moves(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    storage_050(hass_storage)
+    d = hass_storage[f"{DOMAIN}_v2"]["data"]
+    d["version"], d["preset_060"] = "0.6.3", True
+    d["settings"]["knx"] = {str(v): e for v, e in KNX_DEFAULT.items()}
+    d["settings"]["excluded"] = []
+    d["knx_set"] = {str(v): 40.0 for v in VALVES}
+    knx_backend(hass, {e: 40.0 for e in KNX_DEFAULT.values()})
+    _, mgr = await setup(hass, preset=True)
+    mgr.settings["auto_learn"] = False
+    mgr.set_safety({"min_total": 0})
+    for r in ROOMS:
+        set_ist(hass, r["slug"], mgr.data["soll"][r["slug"]] + 0.15)   # nur 0,15 K zu warm: unter dem Totband
+    t = dt_util.utcnow()
+    freezer.move_to(t)
+    before = {v: mgr.pct(v) for v in VALVES}
+    t = await run(mgr, hass, t, 120, freezer=freezer)
+    assert all(mgr.pct(v) == before[v] for v in VALVES)                # kein Zappeln bei kleiner Abweichung

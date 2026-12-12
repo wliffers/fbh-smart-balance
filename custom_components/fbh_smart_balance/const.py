@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "fbh_smart_balance"
-VERSION = "0.6.3"
+VERSION = "0.6.4"
 
 CONF_VL = "vl_entity"
 CONF_OUTDOOR = "outdoor_entity"
@@ -57,6 +57,11 @@ WEATHER_ENTITY = "weather.forecast_home"
 FORECAST_HOURS = (3, 6, 12, 24)
 PV_FORECAST = [("pv_prognose_heute", "sensor.solcast_pv_forecast_prognose_heute"),
                ("pv_prognose_morgen", "sensor.solcast_pv_forecast_prognose_morgen")]
+ACT_BAND_K = 0.3            # messen/loggen ab 0,1 K, aber erst ab hier wirklich stellen (ruhigere Regelung)
+MIN_STEP_PCT = 3.0         # kleiner als das wird ein Ventil nicht verfahren (schont die thermischen Antriebe)
+OVERSHOOT_LOOK_H = 3.0     # Trend so weit vorausgedacht, damit die Automatik vor dem Soll bremst
+BASE_INTERVAL_FAST_H = 6   # Grundstellung früher nachziehen, wenn die Korrektur dauerhaft am Anschlag hängt
+BASE_SAT_FRAC = 0.7        # ... so groß muss der Anteil der Prüfungen am Anschlag sein
 FOREIGN_MIN_PCT = 5.0       # fremdbeheizte Räume dürfen bis hierher schließen (kein Dauerdurchfluss)
 PASSIVE_SETTLE_MIN = 45     # Lernen im Betrieb: so lange muss ein Stellwert stehen, bevor seine Messwerte zählen
 PASSIVE_MIN_N = 6           # ... und so viele ruhige Messungen braucht eine Stufe
@@ -242,6 +247,12 @@ EXTRA_SENSORS: list[tuple[str, str, int]] = [
 EXTRA_SENSORS_2: list[tuple[str, str, int]] = [
     ("sonne_hoehe", "sensor.sun_solar_elevation", 1),
     ("pv_prognose_stunde", "sensor.solcast_pv_forecast_prognose_nachste_stunde", 0),
+]
+# ab 0.6.4, für die späteren Raummodelle (Sonne/Wetter je Raum)
+EXTRA_SENSORS_3: list[tuple[str, str, int]] = [
+    ("sonne_azimut", "sensor.sun_solar_azimuth", 1),
+    ("pv_nordost", "sensor.pv_sudwall_nordost", 2),
+    ("pv_sudwest", "sensor.pv_sudwall_sudwest", 2),
 ]
 
 EVENT_HEADER = ["zeit", "typ", "raum", "ventil", "text", "vorher", "nachher", "empfohlen"]

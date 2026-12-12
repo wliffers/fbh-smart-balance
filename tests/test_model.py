@@ -283,3 +283,16 @@ def test_curve_too_low_names_a_number():
         return UnitDay(**{k: vals.get(k, 24.0) for k in fields})
     res = heating_verdict([day("elw", -0.8, 1.0, 21.2), day("a", 0.0, 0.5), day("b", 0.1, 0.4)], 35.0, 5.0, 0.3)
     assert res.verdict == "tief" and res.dvl is not None and res.dvl <= -0.5 and "anheben" in res.text
+
+
+def test_deadband_and_overshoot_damping():
+    from custom_components.fbh_smart_balance.control import fallback
+    # innerhalb des Totbands: kein Schritt
+    u, e = fallback(22.0, 22.2, 0.0, 0.5, 0.5, 0.12, 0.35, act_band=0.3)
+    assert u == 0.5 and abs(e) < 0.3
+    # zu warm, aber fällt schon kräftig: Projektion schießt unter Soll -> nicht dagegenstellen
+    u2, e2 = fallback(22.0, 22.4, -0.5, 0.5, 0.5, 0.12, 0.35, act_band=0.3, look_h=3.0)
+    assert u2 == 0.5 and e2 < 0
+    # klar zu warm und bleibt zu warm: drosseln
+    u3, _ = fallback(22.0, 23.0, 0.0, 0.5, 0.5, 0.12, 0.35, act_band=0.3, look_h=3.0)
+    assert u3 < 0.5

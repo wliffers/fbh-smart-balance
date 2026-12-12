@@ -53,7 +53,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
         hass.http.register_view(ExportView())
         for handler in (ws_state, ws_set_valve, ws_apply_room, ws_evaluate_room, ws_set_soll, ws_set_excluded,
-                        ws_set_foreign, ws_set_pause, ws_set_settings, ws_note, ws_reset_learning,
+                        ws_set_foreign, ws_set_pause, ws_end_air, ws_set_settings, ws_note, ws_reset_learning,
                         ws_set_knx, ws_set_pct, ws_learn, ws_set_auto, ws_set_min, ws_reject, ws_set_curve,
                         ws_set_safety, ws_set_leitraum):
             websocket_api.async_register_command(hass, handler)
@@ -182,6 +182,12 @@ def ws_set_foreign(hass, connection, msg) -> None:
 @callback
 def ws_set_pause(hass, connection, msg) -> None:
     _run(hass, connection, msg, lambda m: m.set_pause(msg["room"], msg["paused"], msg["why"]))
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/end_air", vol.Required("room"): str})
+@callback
+def ws_end_air(hass, connection, msg) -> None:
+    _run(hass, connection, msg, lambda m: m.end_airing(msg["room"]))
 
 
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/set_settings", vol.Required("settings"): dict})
