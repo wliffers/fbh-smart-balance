@@ -86,7 +86,7 @@ Alle 16 Kreise haben einen KNX-Stellantrieb. Es gibt nichts mehr einzustellen:
 - **Start aus den Handstellungen:** von Hand gedrosselt = halber Anteil, von Hand zu = Mindest-Stellwert.
 - **Lernen ab der ersten Minute:** Im Heizbetrieb merkt sich die App je Stellwert Rücklauf, Spreizung und
   Raumtemperatur und rechnet daraus alle 6 h die Kennlinie. Zusätzlich startet jedes Ventil ohne Kennlinie
-  von selbst einen Lernlauf (100, 60, 40, 25 %), höchstens 3 gleichzeitig und einer je Raum oder Zone.
+  von selbst einen Lernlauf (100, 45, 35, 25 %), höchstens 3 gleichzeitig und einer je Raum oder Zone.
   Eine Kennlinie aus dem Lernlauf gilt sofort.
 - **Fensterkontakte ELW:** Balkontür und Dachfenster wirken auf Wohnzimmer ELW und Bad ELW. Offen = Lüften, die
   Werte zählen nicht, die Automatik wartet. Vorbei ist es, wenn der Raum wieder bis auf 0,2 K warm ist,
@@ -95,6 +95,23 @@ Alle 16 Kreise haben einen KNX-Stellantrieb. Es gibt nichts mehr einzustellen:
 - **Oberfläche:** Räume mit Balken je Ventil (Füllung = Stellwert, Strich = Grundstellung, schraffiert =
   Mindestwert), Verteiler mit allen 16 Kreisen, Protokoll mit Export.
 - **Export:** neue Spalten `<raum>_fenster`, `V<n>_anteil`, `V<n>_lernpunkte`.
+
+## Lernen im Betrieb (ab 0.6.1)
+
+- **Keine Lernläufe von selbst mehr.** Jedes Ventil sammelt im Heizbetrieb je Stellwert Rücklauf, Spreizung und
+  Raumtemperatur. Ab drei Stufen rechnet die App alle 6 h die Kennlinie, auch für Ventile mit einer Kennlinie
+  aus einem Lernlauf. Maßstab ist der höchste gefahrene Stellwert. Liegt er unter 50 %, bleibt „voll offen ab
+  50 %“ als Annahme, gelernt wird die Form darunter.
+- **Tastschritte:** Steht ein Raum 3 h unverändert und nah am Soll (±0,5 K), stellt die App seine Ventile für
+  je 90 min um 5 % nach oben und 5 % nach unten und danach zurück. Nie gegen die Abweichung des Raums,
+  höchstens alle 12 h je Raum, höchstens 4 Räume gleichzeitig. Schalter „Selbst lernen“ unter Mehr.
+- **Schneller bei klarer Abweichung:** Mehr als 0,5 K daneben und nicht auf dem Weg zum Soll: nächster Schritt
+  nach 60 min statt 180, Schritt 1,5-fach, doppelter Korrekturbereich.
+- **Fremdbeheizte Räume** dürfen bis 5 % schließen.
+- **Automatik aus und an** behält die Grundstellung. Nach einem Lernlauf geht das Ventil auf den Wert der Automatik.
+- **Zeichen am Raum:** Ventile voll offen und zu kalt, Ventile am Mindestwert und zu warm, Automatik wartet.
+- **Fensterkontakte** je Raum eintragbar (Raum öffnen, Feld mit dem Fenster-Zeichen).
+- **Export:** `V<n>_kennpunkte` (Stellwert:Wirkung) und `V<n>_messpunkte` (Stellwert:Rücklauf:Spreizung:Anzahl).
 
 ## Installation (HACS)
 

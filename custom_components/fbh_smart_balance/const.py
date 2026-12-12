@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "fbh_smart_balance"
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 
 CONF_VL = "vl_entity"
 CONF_OUTDOOR = "outdoor_entity"
@@ -35,8 +35,18 @@ AIR_WINDOW_MIN = 20         # ... innerhalb dieser Zeit
 AIR_RECOVER_K = 0.2         # bis auf diesen Abstand zum Wert vor dem Lüften zurück = vorbei
 AIR_MAX_HOURS = 6.0         # spätestens dann wird wieder gemessen (ab 0.6.0: 6 h statt 2 h)
 WINDOW_DEBOUNCE_MIN = 2      # Fensterkontakt: so lange offen = Lüften
-LEARN_PARALLEL = 3          # so viele Lernläufe laufen höchstens gleichzeitig (je Raum oder Zone nur einer)
-AUTO_LEARN_STEPS = [100, 60, 40, 25]   # Stufen der selbst gestarteten Lernläufe
+PROBE_IDLE_H = 3            # Tastschritt: so lange muss ein Raum unverändert stehen
+PROBE_STEP_MIN = 90         # ... so lange bleibt jede der zwei Stufen
+PROBE_EVERY_H = 12          # ... frühestens so oft je Raum oder Zone
+PROBE_PARALLEL = 4          # ... so viele Räume gleichzeitig
+PROBE_STEP_PCT = 5          # ... um so viele Prozentpunkte
+PROBE_MAX_DEV_K = 0.5       # ... nur wenn der Raum so nah am Soll ist
+PROBE_ABORT_K = 0.7         # ... Abbruch, wenn er sich so weit entfernt
+PASSIVE_LEVELS = 3          # so viele Stufen braucht die Kennlinie aus dem Betrieb
+FAST_DEV_K = 0.5            # so weit daneben und nicht auf dem Weg zum Soll: schneller und größer nachstellen
+FAST_STEP_MIN = 60          # ... nächster Schritt in dieselbe Richtung schon nach so vielen Minuten
+FAST_STEP_FACTOR = 1.5      # ... Schrittweite mal so viel
+FOREIGN_MIN_PCT = 5.0       # fremdbeheizte Räume dürfen bis hierher schließen (kein Dauerdurchfluss)
 PASSIVE_SETTLE_MIN = 45     # Lernen im Betrieb: so lange muss ein Stellwert stehen, bevor seine Messwerte zählen
 PASSIVE_MIN_N = 6           # ... und so viele ruhige Messungen braucht eine Stufe
 PASSIVE_CHECK_H = 6         # ... so oft wird daraus eine Kennlinie gerechnet

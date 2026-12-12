@@ -14,6 +14,9 @@ const I = {
   air: '<path d="M3 8h10a3 3 0 1 0-3-3M3 16h14a3 3 0 1 1-3 3M3 12h18"/>',
   learn: '<path d="M4 19V5M4 19h16M8 15l4-5 3 3 5-7"/>',
   pause: '<path d="M8 5v14M16 5v14"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  max: '<path d="M12 20V6M6 12l6-6 6 6M5 3h14"/>',
+  min: '<path d="M12 4v14M6 12l6 6 6-6M5 21h14"/>',
   up: '<path d="M12 19V5M5 12l7-7 7 7"/>',
   down: '<path d="M12 5v14M5 12l7 7 7-7"/>',
   ok: '<path d="M5 12l5 5 9-10"/>',
@@ -34,10 +37,17 @@ class FbhBalancePanel extends HTMLElement {
   constructor() {
     super();
     this.attachShadow({ mode: "open" });
-    this._s = { data: null, view: "home", room: null, layout: "auto", range: 7, note: "", error: "", tab: "rooms" };
+    this._s = { data: null, view: "home", room: null, layout: "auto", range: 7, note: "", error: "", tab: "rooms", win: {} };
     try { this._s.layout = localStorage.getItem("fbh_balance_layout") || "auto"; } catch (e) { /* ignore */ }
     this.shadowRoot.addEventListener("click", (ev) => this._onClick(ev));
-    this.shadowRoot.addEventListener("input", (ev) => { if (ev.target.dataset.a === "note") this._s.note = ev.target.value; });
+    this.shadowRoot.addEventListener("input", (ev) => {
+      if (ev.target.dataset.a === "note") this._s.note = ev.target.value;
+      else if (ev.target.dataset.a === "win") {
+        const first = this._s.win[ev.target.dataset.v] === undefined;
+        this._s.win[ev.target.dataset.v] = ev.target.value;
+        if (first) { const pos = ev.target.selectionStart; this._render(); const el = this.shadowRoot.querySelector('[data-a="win"]'); if (el) { el.focus(); el.selectionStart = el.selectionEnd = pos; } }
+      }
+    });
   }
 
   set hass(h) {
@@ -84,7 +94,7 @@ class FbhBalancePanel extends HTMLElement {
     this._render();
   }
 
-  _load() { if (!this._s.note) this._call("state"); }
+  _load() { if (!this._s.note && !Object.keys(this._s.win).length) this._call("state"); }
 
   async _download() {
     try {
@@ -115,7 +125,7 @@ class FbhBalancePanel extends HTMLElement {
     if (a === "layout") { s.layout = v; try { localStorage.setItem("fbh_balance_layout", v); } catch (e) { /* ignore */ } this._render(); }
     else if (a === "tab") { s.tab = v; this._render(); }
     else if (a === "view") { s.view = v; this._render(); }
-    else if (a === "room") { s.room = v; s.view = "room"; s.tab = "rooms"; this._render(); }
+    else if (a === "room") { s.room = v; s.view = "room"; s.tab = "rooms"; s.win = {}; this._render(); }
     else if (a === "back") { s.view = "home"; this._render(); }
     else if (a === "soll") {
       const r = d.rooms.find((x) => x.slug === v);
@@ -126,6 +136,7 @@ class FbhBalancePanel extends HTMLElement {
     else if (a === "learn") this._call("learn", { valve: Number(v), run: el.dataset.run === "1" });
     else if (a === "autolearn") this._call("set_settings", { settings: { auto_learn: el.dataset.on === "1" } });
     else if (a === "total") this._call("set_safety", { safety: { min_total: clamp((d.settings.safety.min_total || 0) + Number(v), 0, 95) } });
+    else if (a === "win-save") { const t = s.win[v]; delete s.win[v]; this._call("set_settings", { settings: { windows: { [v]: t } } }); }
     else if (a === "range") { s.range = Number(v); this._render(); }
     else if (a === "export") this._download();
     else if (a === "note-save") { const t = s.note; s.note = ""; if (t.trim()) this._call("note", { text: t }); else this._render(); }
@@ -153,7 +164,10 @@ class FbhBalancePanel extends HTMLElement {
     const learn = r.valves.some((id) => this._valve(id).learn);
     return `${r.window ? `<span class="ico amb" title="Fenster offen">${svg(I.window)}</span>` : ""}
       ${r.airing && !r.window ? `<span class="ico amb" title="Lüften">${svg(I.air)}</span>` : ""}
-      ${learn ? `<span class="ico on" title="Lernlauf">${svg(I.learn)}</span>` : ""}
+      ${learn || (r.wait && r.wait.kind === "probe") ? `<span class="ico on" title="Lernt">${svg(I.learn)}</span>` : ""}
+      ${r.limit === "cold" ? `<span class="ico cold" title="Ventile voll offen, Raum zu kalt">${svg(I.max)}</span>` : ""}
+      ${r.limit === "warm" ? `<span class="ico amb" title="Ventile am Mindestwert, Raum zu warm">${svg(I.min)}</span>` : ""}
+      ${r.wait && ["hold", "heat"].includes(r.wait.kind) ? `<span class="ico" title="Automatik wartet">${svg(I.clock)}</span>` : ""}
       ${r.soll !== null && !(r.unit_view.auto || {}).on ? `<span class="ico" title="Automatik aus">${svg(I.pause)}</span>` : ""}`;
   }
 
@@ -202,6 +216,14 @@ class FbhBalancePanel extends HTMLElement {
       ${pred !== null ? `<div class="pr" style="left:${pos(pred)}%" title="Prognose"></div>` : ""}
       <div class="mk" style="left:${pos(dev)}%;background:${devColor(dev)}"></div></div>
       <div class="line fine"><span>−1,5</span><span>${dev > 0 ? "+" : ""}${num(dev)} K ${trendArrow(r.trend)}</span><span>+1,5</span></div>`;
+  }
+
+  _waitLine(r) {
+    const w = r.wait;
+    if (!w) return "";
+    const label = { probe: "Tastschritt", learn: "Lernlauf", hold: "Pause", air: "Lüften", heat: "Kein Heizbetrieb" }[w.kind] || "";
+    const until = w.until ? " bis " + new Date(w.until).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" }) : "";
+    return `<div class="setrow" style="min-height:32px"><span class="sub" style="display:flex;gap:6px;align-items:center">${svg(I.clock)} ${label}${until}</span></div>`;
   }
 
   _curve(v) {
@@ -253,6 +275,10 @@ class FbhBalancePanel extends HTMLElement {
         <div class="setrow"><span class="sub">Wunsch</span>${this._stepper(r)}</div>
         <div class="setrow"><span class="sub">Automatik${r.zone ? " · " + esc(r.zone) : ""}</span>
           <button class="sw${a.on ? " on" : ""}" data-a="auto" data-v="${r.slug}" data-on="${a.on ? 0 : 1}" role="switch" aria-checked="${a.on ? "true" : "false"}" aria-label="Automatik"></button></div>
+        ${this._waitLine(r)}
+        <div class="winrow"><span class="ico${r.window ? " amb" : ""}">${svg(I.window)}</span>
+          <input data-a="win" data-v="${r.slug}" value="${esc(s.win[r.slug] ?? (r.windows || []).join(", "))}" placeholder="binary_sensor.…" aria-label="Fensterkontakte ${esc(r.name)}" autocapitalize="off" autocomplete="off" spellcheck="false">
+          ${s.win[r.slug] !== undefined ? `<button class="btn" data-a="win-save" data-v="${r.slug}">OK</button>` : ""}</div>
       </div>
       ${r.valves.map((id) => this._valveCard(this._valve(id))).join("")}`;
   }
@@ -481,6 +507,9 @@ nav.tabs button.on{background:var(--card);color:var(--ink);font-weight:600;box-s
 .ico{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:50%;background:var(--chip);color:var(--ink)}
 .ico.on{background:var(--acc);color:#fff}
 .ico.amb{background:var(--amb);color:#fff}
+.ico.cold{background:var(--cold);color:#fff}
+.winrow{display:flex;gap:8px;align-items:center;margin-top:6px}
+.winrow input{flex:1;min-width:0;height:40px;border:1px solid var(--hair);border-radius:10px;background:var(--bg);color:var(--ink);padding:0 10px;font:inherit;font-size:.8125rem}
 .mini{display:flex;align-items:center;gap:8px;margin-top:8px;font-size:.75rem;color:var(--mut);font-variant-numeric:tabular-nums}
 .mini .vn{flex:none;width:28px}
 .mini .pc{flex:none;width:38px;text-align:right;color:var(--ink)}

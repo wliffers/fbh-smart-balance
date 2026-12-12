@@ -247,3 +247,28 @@ def test_hydraulic_distribution_is_kept():
     assert p[4] == 50 and p[2] == 18 and p[3] == 18
     assert plan_pcts(0.5, curves, {}, {}) == {2: 28.0, 3: 28.0, 4: 28.0}  # ohne Anteile wie bisher
     assert round(design_u(shares, q, {2: 0.0, 3: 0.5, 4: 1.0}), 3) < round(base, 3)
+
+
+def test_curve_from_operating_points_without_full_flow():
+    import math
+    from custom_components.fbh_smart_balance.control import Curve, curve_from_points, fallback
+    true = Curve(10.0, 50.0, 1.0)
+    vl, room, k = 35.0, 21.0, 0.25
+
+    def point(pct):
+        m = true.u(pct)
+        rl = room + (vl - room) * math.exp(-k / m)
+        return {"pct": pct, "rl": round(rl, 2), "sp": round(vl - rl, 2), "ist": room}
+
+    curve, why, pts = curve_from_points([point(p) for p in (15, 20, 25, 30)], Curve())
+    assert curve is not None and why == "" and curve.src == "Betrieb" and curve.p1 == 50
+    assert "angenommen" in curve.note and len(pts) == 4
+    assert 0.05 < curve.u(15) < curve.u(20) < curve.u(30) < 0.7    # Form gelernt, Maßstab aus der Annahme
+    full, _, _ = curve_from_points([point(p) for p in (20, 30, 40, 55)], Curve())
+    assert full is not None and full.note == "" and 40 <= full.p1 <= 55
+    assert curve_from_points([point(p) for p in (15, 20)], Curve())[0] is None
+    flat = [{"pct": p, "rl": 30.0, "sp": 5.0, "ist": 21.0} for p in (20, 25, 30)]
+    assert "reagiert" in curve_from_points(flat, Curve())[1]
+    slow, _ = fallback(22.0, 21.0, 0.0, 0.5, 0.5, 0.12, 0.35)
+    fast, _ = fallback(22.0, 21.0, 0.0, 0.5, 0.5, 0.18, 0.35, 1.5)
+    assert fast > slow

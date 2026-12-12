@@ -680,7 +680,7 @@ async def test_old_protocol_file_gets_the_new_header(hass: HomeAssistant, cfgdir
     await hass.async_block_till_done()
     lines = (folder / "protokoll.csv").read_text(encoding="utf-8").splitlines()
     head = lines[0].split(";")
-    assert head[: len(old_head)] == old_head and head[-1] == "V16_lernpunkte" and "V16_mindest" in head and "V16_richtung" in head and "V16_lernstufe" in head and "wp_waermeleistung" in head
+    assert head[: len(old_head)] == old_head and head[-1] == "V16_messpunkte" and "V16_mindest" in head and "V16_richtung" in head and "V16_lernstufe" in head and "wp_waermeleistung" in head
     assert lines[1] == ";".join(old_row)                               # alte Zeile unverändert
     assert all(len(ln.split(";")) == len(head) for ln in lines[2:])
     body = (await mgr.async_export(None)).decode("utf-8")
@@ -1290,7 +1290,7 @@ async def test_update_to_060_sets_everything_up(hass: HomeAssistant, cfgdir, has
     snap = mgr.snapshot()
     assert all(r["status"] == "auto" for r in snap["rooms"]) and all(v["knx"] for v in snap["valves"])
     head, data = rows(cfgdir)
-    assert head[-1] == "V16_lernpunkte" and data[-1]["wohnzimmer_elw_fenster"] in ("0", "")
+    assert head[-1] == "V16_messpunkte" and data[-1]["wohnzimmer_elw_fenster"] in ("0", "")
     assert data[-1]["V4_anteil"] == "1,00" and data[-1]["V2_anteil"] == "0,29"
 
 
@@ -1330,25 +1330,81 @@ async def test_window_contact_pauses_the_elw(hass: HomeAssistant, cfgdir, hass_s
     assert not mgr.airing("wohnzimmer_elw") and "vorbei" in logs(mgr, "Lüften")[-1]["text"]
 
 
-async def test_learning_starts_by_itself(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+async def test_learning_in_operation_with_probe_steps(hass: HomeAssistant, cfgdir, hass_storage, freezer):
     storage_050(hass_storage)
     knx_backend(hass, {e: 100.0 for e in KNX_DEFAULT.values()} | {REG7: 41.0, REG13: 50.0})
     _, mgr = await setup(hass, preset=True)
     mgr.set_safety({"min_total": 0})
+    for r in ROOMS:
+        set_ist(hass, r["slug"], mgr.data["soll"][r["slug"]])
     t = dt_util.utcnow()
     freezer.move_to(t)
-    t = await run(mgr, hass, t, 30, freezer=freezer)
-    running = [int(k) for k in mgr.data["learn"]]
-    assert len(running) == 3 and 7 not in running and 13 not in running       # V7/V13 haben schon einen Lernlauf
-    units = [mgr.unit_of(VALVES[v]["room"]) for v in running]
-    assert len(set(units)) == 3                                               # je Raum oder Zone nur einer
-    assert "von selbst gestartet" in logs(mgr, "Lernlauf")[0]["text"]
-    assert "Lernlauf" in mgr.data["auto"][units[0]]["why"]
-    # im Betrieb gelernt wird ab der ersten ruhigen Stunde: V7 steht bei 41 %
-    t = await run(mgr, hass, t, 90, freezer=freezer)
-    assert mgr.passive_steps(7) and mgr.passive_steps(7)[0]["pct"] == 40
+    t = await run(mgr, hass, t, 60, freezer=freezer)
+    assert not mgr.data["learn"]                                              # keine Lernläufe von selbst
+    assert set(mgr.data["probe"]) <= {"thea", "kueche"}                       # frisch gestellte Ventile warten 3 h
+    for unit in list(mgr.data["probe"]):
+        mgr._probe_end(unit)
+    mgr.data["probe_t"].clear()
+    t = await run(mgr, hass, t, 150, freezer=freezer)
+    probes = mgr.data["probe"]
+    assert 1 <= len(probes) <= 4
+    unit, st = next(iter(probes.items()))
+    key = next(iter(st["seq"]))
+    home = st["home"][key]
+    assert st["phase"] == 1 and mgr.pct(int(key)) == st["seq"][key][0] != home
+    assert any("Tastschritt: " in e["text"] for e in logs(mgr, "Kennlinie"))
+    t = await run(mgr, hass, t, 20, freezer=freezer)
+    assert "Tastschritt" in mgr.data["auto"][unit]["why"]
+    snap = {r["slug"]: r for r in mgr.snapshot()["rooms"]}
+    assert snap[mgr.unit_rooms(unit)[0]]["wait"]["kind"] == "probe"
+    t = await run(mgr, hass, t, 80, freezer=freezer)
+    assert mgr.data["probe"][unit]["phase"] == 2 and mgr.pct(int(key)) == st["seq"][key][1]
+    t = await run(mgr, hass, t, 95, freezer=freezer)
+    assert unit not in mgr.data["probe"] and mgr.pct(int(key)) == home         # zurück auf den Wert von vorher
+    assert len(mgr.passive_steps(int(key))) >= 2                              # Stufen aus dem Betrieb
+    head, data = rows(cfgdir)
+    assert data[-1][f"V{key}_messpunkte"].count(":") >= 6
+    # weit weg vom Soll: der laufende Tastschritt bricht ab, ein neuer startet nicht
+    other = next(iter(mgr.data["probe"]), None)
+    if other is not None:
+        for r in mgr.unit_rooms(other):
+            set_ist(hass, r, mgr.data["soll"][r] + 1.0)
+        t = await run(mgr, hass, t, 10, freezer=freezer)
+        assert other not in mgr.data["probe"] and any("abgebrochen" in e["text"] for e in logs(mgr, "Kennlinie"))
     mgr.set_settings({"auto_learn": False})
     assert mgr.settings["auto_learn"] is False
+
+
+async def test_update_from_060_repairs_base_and_keeps_it(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    storage_050(hass_storage)
+    d = hass_storage[f"{DOMAIN}_v2"]["data"]
+    d["version"], d["preset_060"] = "0.6.0", True
+    d["settings"]["knx"] = {str(v): e for v, e in KNX_DEFAULT.items()}
+    d["settings"]["excluded"], d["settings"]["auto_learn"] = [], False
+    d["auto"]["thea"]["base"] = 1.0                       # in 0.6.0 aus- und eingeschaltet bei 100 %
+    d["knx_set"] = {str(v): 30.0 for v in VALVES}
+    knx_backend(hass, {e: 30.0 for e in KNX_DEFAULT.values()})
+    _, mgr = await setup(hass, preset=True)
+    assert mgr.data["auto"]["thea"]["base"] == 0.674 and mgr.settings["auto_learn"] is True
+    assert any("Grundstellung zurückgesetzt: Thea" in e["text"] for e in logs(mgr, "System"))
+    assert mgr.min_pct(9) == 5 and mgr.min_pct(7) > 15                        # fremdbeheizt darf fast zu
+    mgr.set_auto("thea", False)
+    mgr.set_auto("thea", True)
+    assert mgr.data["auto"]["thea"]["base"] == 0.674                          # aus und an behält die Grundstellung
+    # ein Lernlauf endet auf dem Wert der Automatik, nicht auf dem von vorher
+    t = dt_util.utcnow()
+    freezer.move_to(t)
+    t = await run(mgr, hass, t, 10, freezer=freezer)
+    mgr.data["auto"]["thea"]["u"] = 0.674
+    mgr.start_learning(7)
+    mgr.data["learn"]["7"]["prev"] = 100.0
+    mgr.stop_learning(7)
+    t = await run(mgr, hass, t, 5, freezer=freezer)
+    assert mgr.pct(7) == mgr._plan([7], 0.674, {})[7] != 100
+    snap = {r["slug"]: r for r in mgr.snapshot()["rooms"]}
+    assert snap["wohnzimmer_elw"]["windows"] == WINDOWS["wohnzimmer_elw"]
+    mgr.set_settings({"windows": {"kueche": "binary_sensor.fenster_kueche"}})
+    assert mgr.windows("kueche") == ["binary_sensor.fenster_kueche"] and mgr.windows("bad_elw") == WINDOWS["bad_elw"]
 
 
 async def test_new_room_starts_automatic_with_its_wunschtemperatur(hass: HomeAssistant, cfgdir, hass_storage, freezer):

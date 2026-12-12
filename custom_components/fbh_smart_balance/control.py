@@ -216,6 +216,58 @@ def curve_from_return(steps: list[dict[str, Any]]) -> tuple[Curve | None, str, l
     return curve, "", out
 
 
+def curve_from_points(steps: list[dict[str, Any]], assume: Curve) -> tuple[Curve | None, str, list[tuple[float, float]]]:
+    """Curve from normal operation: the same physics as curve_from_return, but without a stage at full flow.
+
+    The highest percent value seen is the yardstick. If it lies in the plateau of the assumed curve it counts as
+    full flow, otherwise it gets the effect the assumed curve gives it and the end point (p1) stays as assumed:
+    the shape below is learned, where the valve is fully open is not known yet.
+    """
+    pts = []
+    for r in steps:
+        pct, rl, sp, ist = r.get("pct"), r.get("rl"), r.get("sp"), r.get("ist")
+        if None in (pct, rl, sp, ist):
+            continue
+        pts.append((float(pct), rl + sp, rl, ist, sp))
+    # Stufen, bei denen der Rücklauf schon fast auf Raumtemperatur liegt, sagen nichts über den Durchfluss
+    pts = [p for p in pts if p[2] - p[3] >= RL_ROOM_MIN_K]
+    if len(pts) < 3:
+        return None, "noch zu wenige auswertbare Stufen im Betrieb (mindestens 3)", []
+    ref = max(pts, key=lambda p: p[0])
+    th_ref = (ref[1] - ref[3]) / (ref[2] - ref[3])
+    if th_ref <= 1.05 or ref[4] <= 0:
+        return None, "Rücklauf kaum unter dem Vorlauf: keine Aussage", []
+    full = ref[0] >= assume.p1
+    u_ref = 1.0 if full else assume.u(ref[0])
+    out = []
+    for pct, vl, rl, ist, sp in pts:
+        th = (vl - ist) / (rl - ist)
+        if th <= 1.05 or sp <= 0:
+            continue
+        out.append((pct, min(u_ref * (math.log(th_ref) / math.log(th)) * sp / ref[4], 1.2)))
+    out.sort()
+    if len(out) < 3:
+        return None, "noch zu wenige auswertbare Stufen im Betrieb", out
+    for (p_lo, q_lo), (p_hi, q_hi) in zip(out, out[1:]):
+        if q_lo > q_hi + 0.15:
+            return None, f"widersprüchlich: bei {p_lo:.0f} % mehr Wirkung als bei {p_hi:.0f} %", out
+    qs = [q for _, q in out]
+    if max(qs) - min(qs) < 0.1 * max(qs):
+        return None, "Rücklauf reagiert in den bisherigen Stufen nicht: noch keine Aussage", out
+    gs = (0.3, 0.4, 0.5, 0.6, 0.8, 1.0, 1.25, 1.5, 2.0, 2.5)
+    p1s = range(5, 101, 5) if full else (assume.p1,)
+    fit_ = _grid_fit(out, range(0, 31), p1s, gs)
+    if fit_ is None:
+        return None, "keine Anpassung möglich", out
+    curve, err = fit_
+    if err > CURVE_MAX_RMSE:
+        return None, f"Messpunkte streuen zu stark (Abweichung {_de(err, 2)})", out
+    curve.src, curve.rmse = "Betrieb", err
+    if not full:
+        curve.note = f"bis {ref[0]:.0f} % gelernt, voll offen weiter angenommen bei {assume.p1:.0f} %"
+    return curve, "", out
+
+
 ROOM_GRID_P0 = (0, 5, 10, 15, 20)
 ROOM_GRID_P1 = (20, 25, 30, 40, 50, 60, 80)
 ROOM_GRID_G = (0.5, 1.0, 2.0)
@@ -461,13 +513,13 @@ def choose(model: Model, soll: float, t_now: float, u_past: list[float], u_now: 
 
 
 def fallback(soll: float, t_now: float, trend: float | None, u_now: float, base: float, max_du: float,
-             corr: float) -> tuple[float, float]:
+             corr: float, gain: float = 1.0) -> tuple[float, float]:
     """Without a model: step proportional to where the room is heading. Returns (effect, expected deviation)."""
     e = t_now - soll + (trend or 0.0) * FALLBACK_LOOK_H
     if abs(e) < FALLBACK_MIN_K:
         return u_now, e
     lo, hi = _band(u_now, base, max_du, corr)
-    step = -FALLBACK_GAIN_U * e
+    step = -FALLBACK_GAIN_U * e * gain
     return round(min(hi, max(lo, u_now + step)), 2), e
 
 
