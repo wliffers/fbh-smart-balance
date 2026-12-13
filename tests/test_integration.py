@@ -1375,6 +1375,50 @@ async def test_learning_in_operation_with_probe_steps(hass: HomeAssistant, cfgdi
     assert mgr.settings["auto_learn"] is False
 
 
+def _mark_learned(mgr, v):
+    """V bekommt eine fertige Betriebs-Kennlinie und genug Stützstellen → curve_done(v) True."""
+    from custom_components.fbh_smart_balance.control import Curve
+    mgr.data["vcurve"][str(v)] = {"active": Curve(5, 50, 1.0, "Betrieb", 0.05).as_dict()}
+    mgr.data["passive"][str(v)] = {"20": [9, 9 * 25.0, 9 * 8.0, 9 * 21.0], "25": [9, 9 * 24.0, 9 * 9.0, 9 * 21.0],
+                                   "30": [9, 9 * 23.0, 9 * 10.0, 9 * 21.0]}
+
+
+async def test_065_learned_valve_not_probed(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    storage_050(hass_storage)
+    knx_backend(hass, {e: 100.0 for e in KNX_DEFAULT.values()} | {REG7: 41.0, REG13: 50.0})
+    _, mgr = await setup(hass, preset=True)
+    mgr.set_safety({"min_total": 0})
+    for r in ROOMS:
+        set_ist(hass, r["slug"], mgr.data["soll"][r["slug"]])
+    # Thea (V7) als fertig gelernt markieren, Küche (V13) nicht
+    _mark_learned(mgr, 7)
+    assert mgr.curve_done(7) is True and mgr.curve_done(13) is False
+    t = dt_util.utcnow()
+    freezer.move_to(t)
+    for unit in list(mgr.data["probe"]):
+        mgr._probe_end(unit)
+    mgr.data["probe_t"].clear()
+    t = await run(mgr, hass, t, 210, freezer=freezer)
+    # das gelernte Ventil wird nie angetastet, ein nicht gelerntes darf
+    assert "thea" not in mgr.data["probe"]
+    assert not any("thea" in (e.get("slug") or "") and "Tastschritt: " in e["text"]
+                   for e in logs(mgr, "Kennlinie"))
+
+
+async def test_065_soll_jump_bumps_unit(hass: HomeAssistant, cfgdir):
+    _, mgr = await setup(hass, preset=True)
+    mgr.set_soll("thea", 20.0)
+    st = mgr.data["auto"]["thea"]
+    st["last"] = dt_util.utcnow().isoformat()
+    st["last_dir"] = 1
+    st["chk"] = dt_util.utcnow().isoformat()
+    mgr.data["probe"]["thea"] = {"t": dt_util.utcnow().isoformat(), "phase": 1, "seq": {}, "home": {}}
+    mgr.set_soll("thea", 21.0)
+    # Sollsprung überspringt Wartezeit und beendet einen laufenden Tastschritt
+    assert st["last"] is None and st["last_dir"] is None and st["chk"] is None
+    assert "thea" not in mgr.data["probe"]
+
+
 async def test_update_from_060_repairs_base_and_keeps_it(hass: HomeAssistant, cfgdir, hass_storage, freezer):
     storage_050(hass_storage)
     d = hass_storage[f"{DOMAIN}_v2"]["data"]

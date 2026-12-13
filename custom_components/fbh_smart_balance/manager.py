@@ -122,6 +122,7 @@ from .control import (
     SHARE_FLOOR,
     curve_from_points,
     curve_from_room,
+    CURVE_MAX_RMSE,
     design_share,
     design_u,
     FALLBACK_MIN_K,
@@ -306,6 +307,10 @@ class Manager:
                 safety["min_total"] = SAFETY_MIN_TOTAL
             self.log("System", None, f"Version {VERSION}: Mindest-Durchfluss {safety.get('min_total')} % (die Wärmepumpe "
                                      f"hat hinter der Weiche ihren eigenen Durchfluss), Wettervorhersage im Protokoll.")
+        if old_version in ("0.6.0", "0.6.1", "0.6.2", "0.6.3", "0.6.4") and data.get("preset_060"):
+            self.log("System", None, "Version 0.6.5: Fertig gelernte Ventile werden nicht mehr angetastet "
+                                     "(das Tasten war die Hauptquelle vom Pendeln). Soll- oder Fensteränderung "
+                                     "wirkt sofort ohne Wartezeit. Tasten nur noch bei Raum nah am Soll (±0,3 K).")
         data["target_init"] = True
         if updated:
             # Lernläufe aus 0.4.x: Vorschlag für die Kennlinie gleich aus den vorhandenen Stufen
@@ -591,6 +596,31 @@ class Manager:
 
     def vcurve(self, v: int) -> Curve:
         return Curve.from_dict((self.data["vcurve"].get(str(v)) or {}).get("active"))
+
+    def curve_done(self, v: int) -> bool:
+        """Kennlinie gilt als fertig gelernt: aus Betrieb/Lernlauf, gut angepasst, genug Stützstellen.
+
+        Solche Ventile werden nicht mehr angetastet (0.6.5): das Tasten war die Hauptquelle vom Pendeln.
+        """
+        c = self.vcurve(v)
+        if c.src not in ("Betrieb", "Lernlauf"):
+            return False
+        if c.rmse is not None and c.rmse > CURVE_MAX_RMSE:
+            return False
+        return len(self.passive_steps(v)) >= PASSIVE_LEVELS
+
+    def _bump_unit(self, unit: str) -> None:
+        """Echte Änderung (Soll, Fenster): Wartezeit zwischen Schritten überspringen, sofort neu entscheiden.
+
+        Laufenden Tastschritt dieser Einheit abbrechen, damit er nicht gegen die neue Lage arbeitet.
+        """
+        st = self.data["auto"].get(unit)
+        if st is not None:
+            st["last"] = None
+            st["last_dir"] = None
+            st["chk"] = None
+        if unit in self.data["probe"]:
+            self._probe_end(unit, "Soll/Fenster geändert")
 
     def min_pct(self, v: int) -> float:
         own = (self.settings.get("min_pct") or {}).get(str(v))
@@ -979,6 +1009,8 @@ class Manager:
             self.data["room_status"][slug] = "measuring"
         if value is not None and self.data.get("preset_060") and self.unit_of(slug) not in self.data["auto"]:
             self._auto_start(self.unit_of(slug))
+        # Sollsprung: Wartezeit überspringen, Ventile reagieren sofort (0.6.5)
+        self._bump_unit(self.unit_of(slug))
 
     def evaluate_room(self, slug: str) -> None:
         """'Jetzt bewerten': one step from the current room temperature, without waiting for a phase."""
@@ -1732,6 +1764,8 @@ class Manager:
             seq: dict[str, list[float]] = {}
             home: dict[str, float] = {}
             for v in valves:
+                if self.curve_done(v):
+                    continue                # fertig gelernte Kennlinie: nicht mehr antasten (0.6.5, kein Pendeln)
                 cur, want = self.pct(v), self.data["knx_set"].get(str(v))
                 if cur is None or (want is not None and abs(cur - want) > PCT_TOL):
                     seq = {}
@@ -2067,6 +2101,8 @@ class Manager:
             self.data["air"].pop(r, None)
             self.data["win"].pop(r, None)
         self.log("Lüften", group[0], "Lüften von Hand beendet. Die Automatik regelt wieder.")
+        for unit in {self.unit_of(r) for r in group}:
+            self._bump_unit(unit)       # Fenster zu: sofort nachregeln, keine Wartezeit (0.6.5)
         self._save()
 
     def _watch_air(self, slug: str, now: datetime) -> None:

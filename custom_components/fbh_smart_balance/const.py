@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "fbh_smart_balance"
-VERSION = "0.6.4"
+VERSION = "0.6.5"
 
 CONF_VL = "vl_entity"
 CONF_OUTDOOR = "outdoor_entity"
@@ -40,8 +40,8 @@ PROBE_STEP_MIN = 90         # ... so lange bleibt jede der zwei Stufen
 PROBE_EVERY_H = 12          # ... frühestens so oft je Raum oder Zone
 PROBE_PARALLEL = 4          # ... so viele Räume gleichzeitig
 PROBE_STEP_PCT = 5          # ... um so viele Prozentpunkte
-PROBE_MAX_DEV_K = 0.5       # ... nur wenn der Raum so nah am Soll ist
-PROBE_ABORT_K = 0.7         # ... Abbruch, wenn er sich so weit entfernt
+PROBE_MAX_DEV_K = 0.3       # ... nur wenn der Raum so nah am Soll ist (0.6.5: enger, kein Tasten bei Abweichung)
+PROBE_ABORT_K = 0.5         # ... Abbruch, wenn er sich so weit entfernt (0.6.5: früher abbrechen)
 PASSIVE_LEVELS = 3          # so viele Stufen braucht die Kennlinie aus dem Betrieb
 FAST_DEV_K = 0.5            # so weit daneben und nicht auf dem Weg zum Soll: schneller und größer nachstellen
 FAST_STEP_MIN = 60          # ... nächster Schritt in dieselbe Richtung schon nach so vielen Minuten
