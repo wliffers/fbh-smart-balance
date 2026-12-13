@@ -169,6 +169,35 @@ Alle 16 Kreise haben einen KNX-Stellantrieb. Es gibt nichts mehr einzustellen:
 - **Tasten nur nah am Soll:** Ein Tastschritt startet erst, wenn der Raum höchstens 0,3 K daneben liegt
   (vorher 0,5 K), und bricht schon ab 0,5 K ab (vorher 0,7 K) — kein Lernen, das den Raum verzieht.
 
+## Nichts bleibt hängen, kein Unterschwingen (ab 0.6.6)
+
+Anlass war die Nacht 12./13.12.: Nach einem sonnigen Nachmittag stand das Wohnzimmer der ELW 9 h bei 20,9 °C, die
+Ventile am Anschlag. Drei Dinge griffen ineinander, alle drei sind behoben.
+
+- **Zu kleine Schritte verfallen nicht mehr:** Liegt ein Raum außerhalb der Toleranz und der errechnete Schritt ist
+  kleiner als 3 %, geht die Automatik bis zum kleinsten Schritt weiter, den ein Antrieb wirklich fährt. Vorher
+  rechnete sie jedes Mal denselben zu kleinen Schritt aus und blieb stehen.
+- **Abfang nach einem Hoch:** Hat Sonne oder Belegung den Raum über Soll gehoben und er fällt wieder, geht die
+  Automatik zurück auf die Stellung, die den Raum zuletzt gehalten hat, sobald er in 3 h absehbar am Soll ankommt.
+  Sie wartet nicht, bis er darunter liegt. Ein Rücksprung je Hoch; ein Hoch kurz nach einem eigenen Öffnungsschritt
+  zählt nicht (sonst würde der Raum pendeln).
+- **Zu kalt hat Vorrang:** Öffnungsschritte folgen im Abstand von 45 min statt 60 bis 180, und nach oben begrenzt
+  die Grundstellung nicht mehr. Überschwingen wird hingenommen, Unterschwingen nicht.
+- **Lüften ohne offenen Fensterkontakt sperrt höchstens 45 min** (vorher 6 h). Ist der Raum dabei unter Soll und
+  gedrosselt, gehen die Ventile sofort zurück. Bei offenem Kontakt bleibt alles stehen, solange das Fenster offen ist.
+- **Grundstellung lernt nicht aus einem Hoch:** Stunden, in denen Sonne oder Gäste den Raum heizen, zählen nicht.
+  Liegt ein Raum länger als 18 h über Soll, ist die Grundstellung wirklich zu hoch und wird wieder angepasst.
+- **Wohnzimmer:** Der Fühler Wohnzimmer führt Regelung, Anzeige und Lüften-Erkennung. Der Fühler in der Diele
+  springt nur ein, wenn der andere keinen Wert liefert.
+- **Wächter:** Liegt ein Raum 4 h außerhalb der Toleranz, ohne dass gestellt wurde und ohne dass die Ventile am
+  Anschlag sind, wird der nächste Schritt erzwungen und im Protokoll als „Auffällig“ vermerkt.
+- **Weitere Sperren mit Zeitgrenze:** Meldet ein Aktor 30 min lang einen anderen Wert als gesendet, rechnet die
+  Automatik mit dem gemeldeten weiter. Fehlt 3 h lang das Signal „Heizbetrieb“, stellt sie trotzdem. Ein Tastschritt
+  endet nach spätestens 6 h. Ein Fehler in einem Raum hält die anderen nicht mehr an.
+- **Protokoll:** neue Spalten `<raum>_grund` am Ende: warum die Automatik zuletzt gestellt oder gewartet hat.
+
+Grenze, die bleibt: Sind alle Ventile eines Raums offen und er ist trotzdem zu kalt, hilft nur die Heizkurve.
+
 ## Installation (HACS)
 
 1. HACS → ⋮ → **Benutzerdefinierte Repositories** → URL dieses Repos, Typ **Integration** → Hinzufügen.

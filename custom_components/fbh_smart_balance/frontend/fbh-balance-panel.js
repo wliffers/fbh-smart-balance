@@ -175,7 +175,8 @@ class FbhBalancePanel extends HTMLElement {
 
   // ---------------------------------------------------------------- pieces
 
-  // Ein Raum mit mehreren Fühlern (Zone) wird als ein Raum gezeigt: Mittel der Fühler, alle Ventile
+  // Ein Raum mit mehreren Fühlern (Zone) wird als ein Raum gezeigt: der erste Fühler führt (die anderen
+  // springen nur ein, wenn er fehlt), alle Ventile
   _units() {
     const d = this._s.data;
     const seen = new Set();
@@ -189,8 +190,8 @@ class FbhBalancePanel extends HTMLElement {
       const trends = parts.map((x) => x.trend).filter((x) => x !== null && x !== undefined);
       out.push({ ...r, name: r.zone || r.name, parts,
         valves: parts.flatMap((x) => x.valves),
-        ist: ists.length ? ists.reduce((a, b) => a + b, 0) / ists.length : null,
-        trend: trends.length ? trends.reduce((a, b) => a + b, 0) / trends.length : null,
+        ist: ists.length ? ists[0] : null,
+        trend: trends.length ? trends[0] : null,
         window: parts.some((x) => x.window) ? true : parts.every((x) => x.window === null) ? null : false,
         airing: parts.some((x) => x.airing), windows: r.windows,
         limit: parts.every((x) => x.limit === parts[0].limit) ? parts[0].limit : null });

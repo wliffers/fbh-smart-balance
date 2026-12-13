@@ -20,12 +20,24 @@ from homeassistant.util import dt as dt_util
 
 from .const import (
     AIR_DROP_K,
-    AIR_MAX_HOURS,
+    AIR_MAX_MIN,
     AIR_RECOVER_K,
     AIR_SHORT_K,
     AIR_WINDOW_MIN,
     AMB_DEFAULT,
     AUTO_CHECK_MIN,
+    BASE_SKIP_HOT_H,
+    CATCH_PEAK_K,
+    COLD_STEP_MIN,
+    MISMATCH_MIN,
+    NAG_HOURS,
+    NO_HEAT_HOURS,
+    PROBE_MAX_H,
+    CATCH_OWN_MIN,
+    STEADY_HOLD_MIN,
+    STEADY_MAX_AGE_H,
+    STEADY_TREND_K,
+    STUCK_HOURS,
     AUTO_HOLD_HOURS,
     BASE_DAY_MAX,
     CLIMATE,
@@ -105,9 +117,6 @@ from .const import (
     WINDOW_DEBOUNCE_MIN,
     WINDOWS,
     ZONE_OF,
-    ZONE_TRIM_MAX,
-    ZONE_TRIM_MIN,
-    ZONE_TRIM_PER_K,
     ZONES,
 )
 from .control import (
@@ -311,6 +320,11 @@ class Manager:
             self.log("System", None, "Version 0.6.5: Fertig gelernte Ventile werden nicht mehr angetastet "
                                      "(das Tasten war die Hauptquelle vom Pendeln). Soll- oder Fensteränderung "
                                      "wirkt sofort ohne Wartezeit. Tasten nur noch bei Raum nah am Soll (±0,3 K).")
+        if old_version in ("0.6.0", "0.6.1", "0.6.2", "0.6.3", "0.6.4", "0.6.5") and data.get("preset_060"):
+            self.log("System", None, "Version 0.6.6: Die Automatik bleibt nicht mehr hängen (zu kleine Schritte verfallen "
+                                     "nicht, ein Wächter erzwingt notfalls einen Schritt). Nach einem Hoch durch Sonne "
+                                     "geht es früh zurück, bevor der Raum unter Soll fällt. Lüften ohne offenen "
+                                     "Fensterkontakt sperrt höchstens 45 min. Im Wohnzimmer führt der Fühler Wohnzimmer.")
         data["target_init"] = True
         if updated:
             # Lernläufe aus 0.4.x: Vorschlag für die Kennlinie gleich aus den vorhandenen Stufen
@@ -735,6 +749,8 @@ class Manager:
         for v in VALVES:
             head += [f"V{v}_schritt"]
         head += [name for name, _, _ in EXTRA_SENSORS_3]
+        # ab 0.6.6: warum die Automatik stellt oder wartet
+        head += [f"{r['slug']}_grund" for r in ROOMS]
         return head
 
     def _snapshot_cols(self) -> list[str]:
@@ -810,6 +826,9 @@ class Manager:
             step = self.data["step"].get(str(v)) or {}
             row += ["" if not step else f"{step['d']:+d}"]
         row += [_de(self._num(entity), digits) for _, entity, digits in EXTRA_SENSORS_3]
+        for r in ROOMS:
+            why = str((self.data["auto"].get(self.unit_of(r["slug"])) or {}).get("why") or "")
+            row += [why.replace(";", ",").replace("\n", " ")[:240]]
         return row
 
     def log(self, typ: str, slug: str | None, text: str, valve: int | None = None,
@@ -2079,18 +2098,21 @@ class Manager:
         self._decide(slug, soll, recent, bias, "Messphase")
 
     def _air_group(self, slug: str) -> list[str]:
-        """A room with two sensors (zone) is watched as one: airing on its mean, not on a single sensor."""
+        """A room with two sensors (zone) is watched as one: airing on its leading sensor."""
         if self.data.get("preset_060") and slug in ZONE_OF:
             return list(ZONES[ZONE_OF[slug]]["rooms"])
         return [slug]
 
     def _air_ist(self, slug: str, sample: dict[str, Any] | None = None) -> float | None:
-        vals = []
-        for r in self._air_group(slug):
-            x = sample["ist"].get(r) if sample is not None else self.ist(r)
-            if x is not None:
-                vals.append(x)
-        return mean(vals) if vals else None
+        """Temperature that counts for airing: the leading sensor of the room, now and in an older sample.
+
+        Always the same sensor is compared with itself. A mean would jump when one of two sensors drops out,
+        and that jump looked like airing.
+        """
+        lead = next((r for r in self._air_group(slug) if self.ist(r) is not None), None)
+        if lead is None:
+            return None
+        return sample["ist"].get(lead) if sample is not None else self.ist(lead)
 
     def end_airing(self, slug: str) -> None:
         """End an airing pause by hand (the room's values count again right away)."""
@@ -2109,7 +2131,7 @@ class Manager:
         """Airing: a window contact that is open, or a fast drop of the room temperature. Such samples do not count.
 
         It is over when the room is back within AIR_RECOVER_K of the temperature before, at the latest
-        AIR_MAX_HOURS after the window was closed (or after the drop, for rooms without a contact).
+        AIR_MAX_MIN after the window was closed (or after the drop, for rooms without a contact).
         """
         group = self._air_group(slug)
         if slug != group[0]:
@@ -2151,12 +2173,12 @@ class Manager:
             minutes = (now - start).total_seconds() / 60
             back = ist is not None and ist >= cur["ref"] - AIR_RECOVER_K
             short = bool(cur.get("win")) and cur["ref"] - cur.get("low", cur["ref"]) < AIR_SHORT_K
-            if back or short or minutes >= AIR_MAX_HOURS * 60:
+            if back or short or minutes >= AIR_MAX_MIN:
                 del air[slug]
                 total = (now - begin).total_seconds() / 60
                 why = (f"wieder {_de(ist)} °C" if back else
                        f"kurz gelüftet, der Raum ist nur {_de(cur['ref'] - cur.get('low', cur['ref']))} K gefallen" if short else
-                       f"nach {_de(AIR_MAX_HOURS, 0)} h noch {_de(ist)} °C, es wird trotzdem wieder gemessen")
+                       f"nach {AIR_MAX_MIN} min noch {_de(ist)} °C, die Automatik regelt wieder")
                 self.log("Lüften", slug, f"Lüften vorbei nach {total:.0f} min: {why}.")
             return
         since = now - timedelta(minutes=AIR_WINDOW_MIN)
@@ -2178,7 +2200,7 @@ class Manager:
         air[slug] = {"t": now.isoformat(), "ref": ref}
         self.log("Lüften", slug,
                  f"Lüften erkannt: {_de(ref)} → {_de(ist)} °C in höchstens {AIR_WINDOW_MIN} min. "
-                 f"Bis der Raum wieder warm ist (höchstens {_de(AIR_MAX_HOURS, 0)} h), zählen die Werte nicht.")
+                 f"Bis der Raum wieder warm ist (höchstens {AIR_MAX_MIN} min), zählen die Werte nicht.")
 
     # ------------------------------------------------------- valve monitoring
 
@@ -2640,7 +2662,14 @@ class Manager:
         units = self.units()
         for unit in list(self.data["auto"]):
             if unit in units and (self.data["auto"].get(unit) or {}).get("on"):
-                self._auto_unit(unit, now)
+                try:
+                    self._auto_unit(unit, now)
+                except Exception as err:  # noqa: BLE001 - ein Fehler in einem Raum darf die anderen nicht anhalten
+                    st = self.data["auto"].get(unit) or {}
+                    st["why"] = f"Fehler in der Automatik: {err!r}"
+                    self._nag(unit, st, "err", now, f"Fehler in der Automatik dieses Raums: {err!r}. Die anderen "
+                                                    f"Räume laufen weiter, dieser wird beim nächsten Mal neu geprüft.")
+                    _LOGGER.exception("Automatik %s", unit)
 
     def _day_tick(self, now: datetime, heating: bool, vl: float | None) -> None:
         """One daily line per unit: mean deviation, number of steps, mean flow temperature. Makes two days comparable."""
@@ -2714,6 +2743,67 @@ class Manager:
                  f"Grundstellung angepasst: {self._base_txt(unit, old)} → {self._base_txt(unit, new)}. "
                  f"Mittel der letzten {hours:.0f} h Heizbetrieb: {avg * 100:.0f} % Wirkung{cap}.")
 
+    # ---- 0.6.6: Hilfen, damit die Automatik nicht hängen bleibt
+
+    @staticmethod
+    def _stalled(st: dict[str, Any], key: str, now: datetime, minutes: float) -> bool:
+        """True once the same obstacle has lasted that long. The first sighting is remembered per obstacle."""
+        seen = st.setdefault("stall", {})
+        first = dt_util.parse_datetime(seen.get(key) or "")
+        if first is None:
+            seen[key] = now.isoformat()
+            return False
+        return now - first >= timedelta(minutes=minutes)
+
+    @staticmethod
+    def _unstall(st: dict[str, Any], key: str) -> None:
+        (st.get("stall") or {}).pop(key, None)
+
+    def _nag(self, unit: str, st: dict[str, Any], key: str, now: datetime, text: str) -> None:
+        """The same remark at most every NAG_HOURS."""
+        nags = st.setdefault("nag", {})
+        last = dt_util.parse_datetime(nags.get(key) or "")
+        if last is None or now - last >= timedelta(hours=NAG_HOURS):
+            nags[key] = now.isoformat()
+            self.log("Auffällig", unit, text)
+
+    @staticmethod
+    def _u_for(target: dict[int, float], curves: dict[int, Curve], mins: dict[int, float],
+               shares: dict[int, float], weights: dict[int, float]) -> float:
+        """Requested effect whose plan matches these percentages best (largest effect that does not exceed them)."""
+        total = sum(target.values())
+        lo, hi = 0.0, 1.0
+        for _ in range(24):
+            mid = (lo + hi) / 2
+            if sum(plan_pcts(mid, curves, mins, target, shares, weights).values()) <= total + 0.5:
+                lo = mid
+            else:
+                hi = mid
+        return math.floor(lo * 1000) / 1000     # abrunden: der Plan darf die Ventile nie überschreiten
+
+    def _lead(self, unit: str, since: datetime) -> tuple[str, float] | None:
+        """Room whose sensor leads the unit and its mean of the last 30 min.
+
+        A zone (one room with several sensors) follows its first sensor; the others only step in when it is
+        missing. Samples during airing do not count.
+        """
+        for r in self.unit_rooms(unit):
+            recent = [s["ist"].get(r) for s in self._buffer if s["t"] > since and r not in s["air"]]
+            recent = [x for x in recent if x is not None]
+            if len(recent) >= 3:
+                return r, mean(recent)
+        return None
+
+    @staticmethod
+    def _steady_u(st: dict[str, Any], now: datetime) -> float | None:
+        """Effect that last held the room at Soll for a while (None: not known or too old)."""
+        steady = st.get("steady")
+        if steady:
+            t = dt_util.parse_datetime(steady[1] or "")
+            if t is not None and now - t <= timedelta(hours=STEADY_MAX_AGE_H):
+                return float(steady[0])
+        return None
+
     def _auto_unit(self, unit: str, now: datetime) -> None:
         st = self.data["auto"][unit]
         chk = dt_util.parse_datetime(st.get("chk") or "")
@@ -2722,131 +2812,265 @@ class Manager:
         st["chk"] = now.isoformat()
         valves = self.unit_valves(unit)
         rooms = self.unit_rooms(unit)
+        outside = False
 
-        def wait(why: str) -> None:
+        def wait(why: str, legit: bool = False) -> None:
+            """Nothing is sent. legit: nothing to do or nothing possible; otherwise the watchdog counts the time."""
             st["why"] = why
+            if legit or not outside:
+                st.pop("stuck", None)
+                return
+            first = dt_util.parse_datetime(st.get("stuck") or "")
+            if first is None:
+                st["stuck"] = now.isoformat()
+            elif now - first >= timedelta(hours=STUCK_HOURS):
+                st["stuck"] = now.isoformat()
+                st["force"] = True
+                self.log("Auffällig", unit, f"Automatik seit {STUCK_HOURS} h ohne Schritt, obwohl der Raum außerhalb "
+                                            f"der Toleranz liegt. Der nächste Schritt wird erzwungen. Zuletzt: {why}")
 
         if not self.unit_knx(unit) or not valves:
-            return wait("Nicht alle Ventile haben einen Stellantrieb.")
+            return wait("Nicht alle Ventile haben einen Stellantrieb.", True)
         solls = {r: self.data["soll"].get(r) for r in rooms}
         if any(x is None for x in solls.values()):
-            return wait("Keine Wunschtemperatur.")
+            return wait("Keine Wunschtemperatur.", True)
         if any(str(v) in self.data["boot"] for v in valves):
-            return wait("Startwert wird gesendet.")
+            return wait("Startwert wird gesendet.", True)
         if any(str(v) in self.data["learn"] for v in valves):
-            return wait("Lernlauf läuft.")
-        if unit in self.data["probe"]:
-            return wait("Tastschritt läuft: die App lernt die Kennlinie.")
+            return wait("Lernlauf läuft.", True)
+        probe = self.data["probe"].get(unit)
+        if probe:
+            began = dt_util.parse_datetime(probe.get("t0") or probe.get("t") or "")
+            probe.setdefault("t0", (began or now).isoformat())
+            began = dt_util.parse_datetime(probe["t0"]) or now
+            if now - began < timedelta(hours=PROBE_MAX_H):
+                return wait("Tastschritt läuft: die App lernt die Kennlinie.", True)
+            self._probe_end(unit, f"läuft seit über {PROBE_MAX_H} h")
         hold = dt_util.parse_datetime(st.get("hold") or "")
         if hold is not None and now < hold:
-            return wait(f"Von Hand gestellt, Automatik pausiert bis {dt_util.as_local(hold).strftime('%H:%M')}.")
-        if any(self.paused(r) or self.airing(r) for r in rooms):
-            return wait("Raum pausiert oder Lüften erkannt.")
-        if not self._last_heating:
-            return wait("Kein Heizbetrieb (Abtauung, Warmwasser): keine Entscheidung.")
+            return wait(f"Von Hand gestellt, Automatik pausiert bis {dt_util.as_local(hold).strftime('%H:%M')}.", True)
         current: dict[int, float] = {}
         for v in valves:
             cur = self.pct(v)
             if cur is None:
-                return wait(f"V{v}: Stellantrieb meldet keinen Wert. Keine Entscheidung, der Aktor bleibt, wo er ist.")
+                if self._stalled(st, f"none{v}", now, MISMATCH_MIN):
+                    self._nag(unit, st, f"none{v}", now, f"V{v}: der Stellantrieb meldet seit über {MISMATCH_MIN} min "
+                                                         f"keinen Wert. Die Automatik kann diesen Raum nicht stellen.")
+                return wait(f"V{v}: Stellantrieb meldet keinen Wert. Keine Entscheidung, der Aktor bleibt, wo er ist.", True)
+            self._unstall(st, f"none{v}")
             want = self.data["knx_set"].get(str(v))
             if want is not None and abs(cur - want) > PCT_TOL:
-                return wait(f"V{v}: {want:.0f} % gesendet, der Aktor meldet {cur:.0f} %. Wartet auf die Bestätigung.")
+                if not self._stalled(st, f"mis{v}", now, MISMATCH_MIN):
+                    return wait(f"V{v}: {want:.0f} % gesendet, der Aktor meldet {cur:.0f} %. Wartet auf die Bestätigung.",
+                                True)
+                # der Aktor bleibt dabei: mit dem gemeldeten Wert weiterrechnen statt ewig zu warten
+                self.data["knx_set"][str(v)] = cur
+                self._nag(unit, st, f"mis{v}", now, f"V{v}: {want:.0f} % gesendet, der Aktor meldet seit über "
+                                                    f"{MISMATCH_MIN} min {cur:.0f} %. Die Automatik rechnet mit "
+                                                    f"{cur:.0f} % weiter. Status-Gruppenadresse und Aktor prüfen.")
+            self._unstall(st, f"mis{v}")
             current[v] = cur
-        since = now - timedelta(minutes=30)
-        devs = []
-        for r in rooms:
-            recent = [s["ist"].get(r) for s in self._buffer if s["t"] > since and r not in s["air"]]
-            recent = [x for x in recent if x is not None]
-            if len(recent) < 3:
-                return wait("Zu wenig Messwerte vom Raumfühler.")
-            devs.append(mean(recent) - float(solls[r]))
-        soll = mean(float(x) for x in solls.values())
-        ist = soll + mean(devs)
-        if len(rooms) > 1 and self.data.get("preset_060"):
-            # Zone: der wärmere Raum bekommt weniger vom gemeinsamen Durchfluss, der kühlere mehr
-            trim = dict(st.get("trim") or {})
-            for r, d in zip(rooms, devs):
-                want = min(ZONE_TRIM_MAX, max(ZONE_TRIM_MIN, 1.0 - ZONE_TRIM_PER_K * (d - mean(devs))))
-                old = trim.get(r, 1.0)
-                if abs(want - old) >= 0.1:
-                    trim[r] = round(old + 0.5 * (want - old), 2)
-            st["trim"] = trim
         curves = {v: self.vcurve(v) for v in valves}
         mins = {v: self.min_pct(v) for v in valves}
         weights = {v: self.weight(v) for v in valves}
+        if len(rooms) > 1 and self.data.get("preset_060"):
+            st["trim"] = {}             # 0.6.6: ein Fühler führt, die Verteilung in der Zone bleibt wie im Abgleich
         shares = {v: self.share(v) for v in valves}
 
+        def plan(u: float) -> dict[int, float]:
+            return plan_pcts(u, curves, mins, current, shares, weights)
+
         def eff(u: float) -> float:
-            pcts = plan_pcts(u, curves, mins, current, shares, weights)
+            pcts = plan(u)
             return unit_u([(weights[v], curves[v].u(pcts[v])) for v in valves]) or 0.0
 
+        # Wirkung, die zu den Ventilen passt: nach einer neuen Kennlinie, einem Neustart oder einer Begrenzung
+        # steht sonst eine Zahl im Speicher, zu der die Ventile gar nicht stehen
         u_now = st.get("u")
-        if u_now is None:
-            u_now = unit_u([(weights[v], curves[v].u(current[v])) for v in valves]) or 0.0
-            st["u"] = round(u_now, 3)
+        if u_now is None or any(abs(plan(u_now)[v] - current[v]) >= MIN_STEP_PCT for v in valves):
+            u_now = self._u_for(current, curves, mins, shares, weights)
+            st["u"] = u_now
+        u_floor = self._u_for(plan(0.0), curves, mins, shares, weights)     # darunter bewegt sich kein Ventil mehr
         if st.get("base") is None:
             st.update({"base": round(u_now, 3), "base_t": now.isoformat(), "acc": [0.0, 0]})
+        base = float(st["base"])
+        if any(self.paused(r) or self.airing(r) for r in rooms):
+            # Lüften ohne offenen Kontakt: nicht stundenlang gedrosselt stehen bleiben, wenn es schon zu kalt ist
+            raw_room = next((r for r in rooms if self.ist(r) is not None), None)
+            raw = None if raw_room is None else self.ist(raw_room)
+            steady = self._steady_u(st, now)
+            back = base if steady is None else steady
+            if (not any(self.paused(r) for r in rooms) and not any(self.window_open(r) for r in rooms)
+                    and raw is not None and raw < float(solls[raw_room]) and u_now < back - 0.01):
+                pcts = plan(back)
+                if any(abs(pcts[v] - current[v]) >= 0.5 for v in valves):
+                    for v in valves:
+                        if abs(pcts[v] - current[v]) >= 0.5:
+                            self._send_pct(v, pcts[v])
+                            self.data["changed"][str(v)] = now.isoformat()
+                            self.data["step"][str(v)] = {"d": round(pcts[v] - current[v]), "t": now.isoformat()}
+                    self.log("Automatik", unit,
+                             f"Lüften erkannt, kein Fenster offen, Raum {_de(raw)} °C unter Soll: zurück auf "
+                             f"{' · '.join(f'V{v} {pcts[v]:.0f} %' for v in valves)} (Wirkung {u_now * 100:.0f} → "
+                             f"{back * 100:.0f} %), damit der Raum nicht auskühlt.",
+                             before=" ".join(f"{current[v]:.0f}" for v in valves),
+                             after=" ".join(f"{pcts[v]:.0f}" for v in valves))
+                st.update({"u": round(back, 3), "last": now.isoformat(), "last_dir": 1})
+            return wait("Raum pausiert oder Lüften erkannt.", True)
+        if not self._last_heating:
+            if not self._stalled(st, "heat", now, NO_HEAT_HOURS * 60):
+                return wait("Kein Heizbetrieb (Abtauung, Warmwasser): keine Entscheidung.", True)
+            self._nag(unit, st, "heat", now, f"Seit über {NO_HEAT_HOURS} h kein Heizbetrieb gemeldet. Die Automatik "
+                                             f"stellt trotzdem weiter.")
+        else:
+            self._unstall(st, "heat")
+        since = now - timedelta(minutes=30)
+        lead = self._lead(unit, since)
+        if lead is None:
+            if self._stalled(st, "ist", now, 60):
+                self._nag(unit, st, "ist", now, "Seit über 60 min kein Wert vom Raumfühler. Die Automatik kann diesen "
+                                                "Raum nicht regeln, die Ventile bleiben stehen.")
+            return wait("Zu wenig Messwerte vom Raumfühler.", True)
+        self._unstall(st, "ist")
+        lead_room, ist = lead
+        soll = float(solls[lead_room])
+        tol = float(self.settings["tolerance"])
+        dev = ist - soll
+        outside = abs(dev) > tol
+        force = bool(st.pop("force", False))
         if self.settings.get("leitraum") == unit:
             st["base"] = 1.0
         else:
             self._adapt_base(unit, st, now)
         base = float(st["base"])
-        acc = st.setdefault("acc", [0.0, 0])
-        acc[0] += u_now
-        acc[1] += 1
         lim = self.limits(unit)
+        acc = st.setdefault("acc", [0.0, 0])
         if len(acc) < 3:
             acc.append(0)
-        if lim["corr"] > 0 and abs(u_now - base) >= 0.95 * lim["corr"]:
-            acc[2] += 1                 # Korrektur hängt am Anschlag: Grundstellung darf früher nachziehen
+        # Grundstellung lernt nur aus Heizbetrieb und nicht aus einem Hoch, in dem Sonne oder Gäste den Raum heizen.
+        # Liegt ein Raum länger als BASE_SKIP_HOT_H über Soll, ist es kein Hoch mehr: dann ist die Grundstellung zu hoch.
+        ep0 = st.get("ep")
+        ep_t = dt_util.parse_datetime((ep0 or {}).get("t") or "")
+        hot = (ep0 is not None or dev > tol) and (ep_t is None or now - ep_t < timedelta(hours=BASE_SKIP_HOT_H))
+        if self._last_heating and not hot:
+            acc[0] += u_now
+            acc[1] += 1
+            if lim["corr"] > 0 and abs(u_now - base) >= 0.95 * lim["corr"]:
+                acc[2] += 1             # Korrektur hängt am Anschlag: Grundstellung darf früher nachziehen
         model = Model.from_dict(self.data["models"].get(unit))
         vl, out = self.vl(), self.outdoor()
         pv = (self._num(self.settings.get("pv_entity") or None) or 0.0) / 1000.0
-        trend = self._unit_trend(unit)
-        where = " (Mittel der Zone)" if unit in ZONES else ""
+        trend = self._room_trend(lead_room)
+        where = f" (Fühler {ROOM_BY_SLUG[lead_room]['name']})" if unit in ZONES else ""
         now_txt = " · ".join(f"V{v} {current[v]:.0f} %" for v in valves)
-        if model is not None and model.ok and vl is not None and out is not None:
+        last = dt_util.parse_datetime(st.get("last") or "")
+        mins_since = None if last is None else int((now - last).total_seconds() // 60)
+        # Stellung merken, mit der der Raum wirklich gehalten wurde: seit STEADY_HOLD_MIN nichts gestellt, am Soll,
+        # ruhig. Nur dorthin springt die Automatik zurück. Ein Wert im Vorbeigehen zählt nicht (sonst pendelt es).
+        if (abs(dev) <= tol and (trend is None or abs(trend) < STEADY_TREND_K) and st.get("ep") is None
+                and mins_since is not None and mins_since >= STEADY_HOLD_MIN):
+            # nicht während eines Hochs: da halten Sonne oder Gäste den Raum, nicht die Ventile
+            st["steady"] = [round(u_now, 3), now.isoformat()]
+        steady = self._steady_u(st, now)
+        ep = st.get("ep")
+        if dev > tol:
+            if ep is None:
+                # Fremdwärme (Sonne, Gäste) oder selbst gemacht? Kurz nach einem Öffnungsschritt ist es die Heizung.
+                own = st.get("last_dir") == 1 and mins_since is not None and mins_since < CATCH_OWN_MIN
+                ep = st["ep"] = {"peak": round(dev, 2), "t": now.isoformat(), "ext": not own}
+            else:
+                ep["peak"] = round(max(float(ep["peak"]), dev), 2)
+        back = base if steady is None else steady
+        proj = ist + (trend or 0.0) * OVERSHOOT_LOOK_H
+        catch = None
+        if u_now < back - 0.01:
+            if dev < -tol and steady is not None:
+                catch = "zu kalt und gedrosselt"
+            elif ep is not None and ep.get("ext") and float(ep["peak"]) >= CATCH_PEAK_K and (
+                    dev <= 0.1 or (trend is not None and trend < 0 and proj <= soll)):
+                catch = f"nach dem Hoch (+{_de(float(ep['peak']))} K) fällt der Raum, in {OVERSHOOT_LOOK_H:.0f} h etwa {_de(proj)} °C"
+        if ep is not None and dev <= 0.1:
+            st.pop("ep", None)
+        far = False
+        if catch:
+            # Abfang: nicht warten, bis der Raum unter Soll liegt, und nicht in kleinen Schritten zurück
+            new_u, pred, keep = round(back, 3), soll, proj
+            mode, gap, force = "Abfang", 0, True
+            st.pop("ep", None)
+            reason = (f"Raum {_de(ist, 2)} °C{where}, Soll {_de(soll)} °C: {catch}. Zurück auf die Stellung, "
+                      f"die den Raum zuletzt gehalten hat")
+        elif model is not None and model.ok and vl is not None and out is not None:
             hour = int(now.timestamp() // 3600)
             by_t = {int(h["t"]): h for h in self._unit_rows(unit)[-(model.tau + 2):]}
             u_past = [((by_t.get(hour - k) or {}).get("u") or {}).get(unit, u_now) for k in range(model.tau, 0, -1)]
             new_u, pred, keep = choose(model, soll, ist, u_past, u_now, base, eff, vl, out, pv,
-                                       lim["max_du"], lim["corr"], act_band=float(self.settings["tolerance"]))
+                                       lim["max_du"], lim["corr"], act_band=tol)
             mode, gap = "Modell", max(30, model.tau * 30)
             reason = (f"Raum {_de(ist, 2)} °C{where}, Soll {_de(soll)} °C. Prognose in {model.tau + 3} h: "
                       f"{_de(keep, 2)} °C bei {now_txt}")
         else:
             towards = trend is not None and (soll - ist) * trend > 0 and abs(trend) >= TREND_TURN_K
-            far = self.data.get("preset_060") and abs(ist - soll) > FAST_DEV_K and not towards
+            far = bool(self.data.get("preset_060")) and abs(dev) > FAST_DEV_K and not towards
             gain = FAST_STEP_FACTOR if far else 1.0
-            # deutlich daneben: auch weiter von der Grundstellung weg, sonst bleibt ein kalter Raum halb offen hängen
-            new_u, e = fallback(soll, ist, trend, u_now, base, lim["max_du"] * gain,
-                                min(1.0, lim["corr"] * 2) if far else lim["corr"], gain,
-                                act_band=FALLBACK_MIN_K if far else float(self.settings["tolerance"]),
-                                look_h=OVERSHOOT_LOOK_H)
+            # deutlich daneben: auch weiter von der Grundstellung weg, sonst bleibt ein kalter Raum halb offen hängen.
+            # Zu kalt gibt es keine Grenze nach oben: Unterschwingen ist schlimmer als Überschwingen.
+            corr = 1.0 if dev < -tol else (min(1.0, lim["corr"] * 2) if far else lim["corr"])
+            new_u, e = fallback(soll, ist, trend, u_now, base, lim["max_du"] * gain, corr, gain,
+                                act_band=FALLBACK_MIN_K if far else tol, look_h=OVERSHOOT_LOOK_H)
             pred = keep = soll + e
             mode, gap = "Trend", TREND_OTHER_DIR_MIN
             reason = (f"Raum {_de(ist, 2)} °C{where}, Soll {_de(soll)} °C, Trend "
                       f"{'–' if trend is None else f'{trend:+.2f}'.replace('.', ',')} K/h (noch kein Raummodell)")
+        if force and not catch and abs(new_u - u_now) < 1e-9 and abs(dev) > tol:
+            # Wächter: der Regler will nichts ändern, der Raum liegt aber seit Stunden daneben
+            new_u = min(1.0, max(0.0, u_now + (lim["max_du"] if dev < 0 else -lim["max_du"])))
+        new_u = max(new_u, u_floor)     # nicht unter den Anschlag rechnen: der Rückweg würde nur länger
+        outside = outside or abs(keep - soll) > tol
         st.update({"mode": mode, "ist": round(ist, 2), "pred": round(pred, 2), "keep": round(keep, 2),
                    "pct": round(mean(current.values()), 1)})
-        pcts = plan_pcts(new_u, curves, mins, current, shares, weights)
-        # kleine Änderungen nicht fahren: schont die Antriebe (ein Ventil am Mindest-/Maximalwert darf dorthin)
-        for v in valves:
-            if abs(pcts[v] - current[v]) < MIN_STEP_PCT and not (pcts[v] <= mins[v] + 0.1 or pcts[v] >= 99.9):
-                pcts[v] = current[v]
+        pcts = plan(new_u)
+        if not force:
+            # kleine Änderungen nicht fahren: schont die Antriebe (ein Ventil am Mindest-/Maximalwert darf dorthin)
+            for v in valves:
+                if abs(pcts[v] - current[v]) < MIN_STEP_PCT and not (pcts[v] <= mins[v] + 0.1 or pcts[v] >= 99.9):
+                    pcts[v] = current[v]
+        if (all(abs(pcts[v] - current[v]) < 0.5 for v in valves) and (outside or force) and not catch
+                and abs(new_u - u_now) > 1e-9):
+            # außerhalb der Toleranz darf ein zu kleiner Schritt nicht verfallen: bis zum kleinsten Schritt weitergehen,
+            # den ein Antrieb wirklich fährt. Sonst rechnet die Automatik jedes Mal dasselbe und bleibt stehen.
+            need_dir = 1 if new_u > u_now else -1
+            end = 1.0 if need_dir > 0 else u_floor
+            u_try = new_u
+            while (end - u_try) * need_dir > 1e-6:
+                u_try = round(min(1.0, max(u_floor, u_try + 0.02 * need_dir)), 3)
+                trial = plan(u_try)
+                if any(abs(trial[v] - current[v]) >= MIN_STEP_PCT for v in valves):
+                    new_u, pcts = u_try, trial
+                    break
+            else:
+                trial = plan(end)       # bis zum Ende nichts Größeres: dann eben den kleinen Rest fahren
+                if any(abs(trial[v] - current[v]) >= 0.5 for v in valves):
+                    new_u, pcts = end, trial
         if all(abs(pcts[v] - current[v]) < 0.5 for v in valves):
-            tol = float(self.settings["tolerance"])
+            if catch:
+                st["u"] = round(new_u, 3)
             if keep > soll + tol and all(current[v] <= mins[v] + 0.5 for v in valves):
                 return wait(f"{reason}. Am Mindest-Stellwert: mit diesen Ventilen geht nicht weniger. "
-                            f"Mindest-Stellwert oder Heizkurve prüfen.")
+                            f"Mindest-Stellwert oder Heizkurve prüfen.", True)
             if keep < soll - tol and all(curves[v].u(current[v]) >= 0.999 for v in valves):
-                return wait(f"{reason}. Ventile voll offen: mehr geht nur über die Heizkurve.")
-            return wait(f"{reason}. Bleibt bei {now_txt}.")
+                return wait(f"{reason}. Ventile voll offen: mehr geht nur über die Heizkurve.", True)
+            if dev > tol and all(current[v] <= mins[v] + 0.5 for v in valves):
+                return wait(f"{reason}. Am Mindest-Stellwert, der Raum ist über Soll.", True)
+            if dev < -tol and all(curves[v].u(current[v]) >= 0.999 for v in valves):
+                return wait(f"{reason}. Ventile voll offen, der Raum ist unter Soll.", True)
+            return wait(f"{reason}. Bleibt bei {now_txt}.", not outside)
         direction = 1 if (new_u > u_now or (new_u == u_now and sum(pcts.values()) > sum(current.values()))) else -1
-        last = dt_util.parse_datetime(st.get("last") or "")
-        mins_since = None if last is None else int((now - last).total_seconds() // 60)
-        if mode == "Modell":
+        cold_open = direction > 0 and dev < -tol
+        if force:
+            pass                        # Abfang oder Wächter: keine Wartezeit
+        elif mode == "Modell":
+            if cold_open:
+                gap = min(gap, COLD_STEP_MIN)
             if mins_since is not None and mins_since < gap:
                 return wait(f"{reason}. Wartet: letzte Änderung vor {mins_since} min, Abstand mindestens {gap} min.")
         else:
@@ -2854,15 +3078,17 @@ class Manager:
             need = TREND_SAME_DIR_MIN if same else TREND_OTHER_DIR_MIN
             if same and far and (soll - ist) * direction > 0:
                 need = FAST_STEP_MIN        # deutlich daneben und nicht auf dem Weg: nicht drei Stunden warten
+            if cold_open:
+                need = min(need, COLD_STEP_MIN)     # zu kalt: Öffnen wird nicht ausgebremst
             if mins_since is not None and mins_since < need:
                 return wait(f"{reason}. Wartet: letzte Änderung vor {mins_since} min, "
                             f"{'noch ein Schritt in dieselbe Richtung' if same else 'ein Schritt zurück'} "
                             f"frühestens nach {need} min (die letzte Änderung wirkt noch nicht im Raum).")
             if (ist - soll) * direction > FALLBACK_MIN_K:
                 return wait(f"{reason}. Kein Schritt gegen die Abweichung: der Raum ist "
-                            f"{'über' if ist > soll else 'unter'} Soll.")
+                            f"{'über' if ist > soll else 'unter'} Soll.", True)
             if same and trend is not None and (soll - ist) * trend > 0 and abs(trend) >= TREND_TURN_K:
-                return wait(f"{reason}. Der Raum bewegt sich schon Richtung Soll: kein weiterer Schritt.")
+                return wait(f"{reason}. Der Raum bewegt sich schon Richtung Soll: kein weiterer Schritt.", True)
         sent: dict[int, float] = {}
         limited = []
         for v in valves:
@@ -2874,20 +3100,21 @@ class Manager:
                     p = allowed
             sent[v] = p
         if all(abs(sent[v] - current[v]) < 0.5 for v in valves):
-            return wait(f"{reason}. Sicherheitsgrenze: {'; '.join(limited)}.")
+            return wait(f"{reason}. Sicherheitsgrenze: {'; '.join(limited)}.", True)
         self.data.setdefault("day", {}).setdefault(unit, {"dev": 0.0, "n": 0, "vl": 0.0, "steps": 0})["steps"] += 1
         for v, p in sent.items():
             if abs(p - current[v]) >= 0.5:
                 self._send_pct(v, p)
                 self.data["changed"][str(v)] = now.isoformat()
                 self.data["step"][str(v)] = {"d": round(p - current[v]), "t": now.isoformat()}
-        u_sent = new_u if not limited else (unit_u([(weights[v], curves[v].u(sent[v])) for v in valves]) or 0.0)
+        u_sent = new_u if not limited else self._u_for(sent, curves, mins, shares, weights)
         st.update({"u": round(u_sent, 3), "last": now.isoformat(), "last_dir": direction})
+        st.pop("stuck", None)
         to = f", damit erwartet {_de(pred, 2)} °C" if mode == "Modell" else ""
         new_txt = " · ".join(f"V{v} {sent[v]:.0f} %" for v in valves)
-        corr = u_sent - base
+        corr_now = u_sent - base
         text = (f"{reason}{to}. Stellwert {now_txt} → {new_txt} (Wirkung {u_now * 100:.0f} → {u_sent * 100:.0f} %, "
-                f"Grundstellung {base * 100:.0f} %, Korrektur {corr * 100:+.0f} %)"
+                f"Grundstellung {base * 100:.0f} %, Korrektur {corr_now * 100:+.0f} %)"
                 f"{'. Begrenzt: ' + '; '.join(limited) if limited else ''}.")
         st["why"] = text
         self.log("Automatik", unit, f"{mode}: {text}",

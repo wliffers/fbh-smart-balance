@@ -347,10 +347,12 @@ async def test_airing_is_not_evaluated(hass: HomeAssistant, cfgdir, freezer):
     t = await run(mgr, hass, t, 10, freezer=freezer)
     assert len(logs(mgr, "Lüften")) == 2 and "vorbei" in logs(mgr, "Lüften")[1]["text"]
     assert mgr.data["phases"]["thea"]["n"] > n
-    # bleibt kalt (Kippfenster): nach 6 h wird wieder gemessen
+    # bleibt kalt (Kippfenster): nach 45 min regelt die Automatik wieder (bis 0.6.5: erst nach 6 h)
     set_ist(hass, "thea", 20.0)
-    t = await run(mgr, hass, t, 365, freezer=freezer)
-    assert len(logs(mgr, "Lüften")) == 4 and "trotzdem wieder gemessen" in logs(mgr, "Lüften")[3]["text"]
+    t = await run(mgr, hass, t, 30, freezer=freezer)
+    assert mgr.airing("thea")
+    t = await run(mgr, hass, t, 25, freezer=freezer)
+    assert len(logs(mgr, "Lüften")) == 4 and "die Automatik regelt wieder" in logs(mgr, "Lüften")[3]["text"]
     assert not mgr.airing("thea")
 
 
@@ -620,7 +622,7 @@ async def test_heating_curve_hint(hass: HomeAssistant, cfgdir, freezer):
         mgr.set_soll(slug, 21.0)
     t = await run(mgr, hass, t, 20, freezer=freezer)
     assert mgr.snapshot()["curve_hint"] == [] and not logs(mgr, "Heizkurve")
-    set_ist(hass, "kueche", 20.3)                        # fällt schnell: gilt erst 6 h lang als Lüften
+    set_ist(hass, "kueche", 20.3)                        # fällt schnell: gilt erst 45 min lang als Lüften
     t = await run(mgr, hass, t, 400, freezer=freezer)
     assert not logs(mgr, "Heizkurve")                    # ein Raum allein ist kein Hinweis
     set_ist(hass, "badezimmer", 20.5)
@@ -630,7 +632,8 @@ async def test_heating_curve_hint(hass: HomeAssistant, cfgdir, freezer):
     assert "Küche -0,7 K" in logs(mgr, "Heizkurve")[0]["text"]
     mgr.set_valve(13, 337.5)                             # gedrosselt: dann ist es das Ventil, nicht die Kurve
     t = await run(mgr, hass, t, 60, freezer=freezer)
-    assert len(logs(mgr, "Heizkurve")) == 1              # Hinweis flattert nicht, er bleibt erst einmal stehen
+    hints = [e for e in logs(mgr, "Heizkurve") if not e["text"].startswith("Bewertung am Leitraum")]
+    assert len(hints) == 1                               # Hinweis flattert nicht, er bleibt erst einmal stehen
     await run(mgr, hass, t, 70, freezer=freezer)
     assert mgr.snapshot()["curve_hint"] == [] and "erledigt" in logs(mgr, "Heizkurve")[-1]["text"]
 
@@ -680,7 +683,7 @@ async def test_old_protocol_file_gets_the_new_header(hass: HomeAssistant, cfgdir
     await hass.async_block_till_done()
     lines = (folder / "protokoll.csv").read_text(encoding="utf-8").splitlines()
     head = lines[0].split(";")
-    assert head[: len(old_head)] == old_head and head[-1] == "pv_sudwest" and "V16_schritt" in head and "V16_mindest" in head and "V16_richtung" in head and "V16_lernstufe" in head and "wp_waermeleistung" in head
+    assert head[: len(old_head)] == old_head and head[-1] == "bad_elw_grund" and "pv_sudwest" in head and "V16_schritt" in head and "V16_mindest" in head and "V16_richtung" in head and "V16_lernstufe" in head and "wp_waermeleistung" in head
     assert lines[1] == ";".join(old_row)                               # alte Zeile unverändert
     assert all(len(ln.split(";")) == len(head) for ln in lines[2:])
     body = (await mgr.async_export(None)).decode("utf-8")
@@ -938,7 +941,7 @@ async def test_automatic_brings_a_room_to_target_and_holds_it(hass: HomeAssistan
     assert abs(sum(last) / len(last) - 20.0) < 0.2 and max(last) - min(last) < 0.5
     assert all(p >= 21 for p in pcts[1:])                     # nie unter dem Mindest-Stellwert
     auto = logs(mgr, "Automatik")
-    assert len(auto) >= 3 and len(auto) < 60 and "Stellwert" in auto[-1]["text"]
+    assert len(auto) >= 3 and len(auto) < 30 and any("Stellwert" in e["text"] for e in auto[-3:])
     assert mgr.data["models"].get("thea") is not None         # Modell aus den eigenen Stundenwerten
     assert len(mgr.data["hist"]) >= 70
     head, data = rows(cfgdir)
@@ -1229,7 +1232,7 @@ async def test_update_from_041_keeps_the_automatic(hass: HomeAssistant, cfgdir, 
     assert cand and cand["src"] == "Lernlauf" and "40 %" in cand["note"] and mgr.vcurve(7).src == "Annahme"
     await run(mgr, hass, dt_util.utcnow(), 20)
     st = mgr.data["auto"]["thea"]
-    assert st["base"] is not None and st["acc"][1] >= 1       # Grundstellung aus dem jetzigen Stellwert
+    assert st["base"] is not None and len(st["acc"]) == 3     # Grundstellung aus dem jetzigen Stellwert
 
 
 # ----------------------------------------------------------------------------- 0.6.0: alles mit Stellantrieb
@@ -1290,7 +1293,7 @@ async def test_update_to_060_sets_everything_up(hass: HomeAssistant, cfgdir, has
     snap = mgr.snapshot()
     assert all(r["status"] == "auto" for r in snap["rooms"]) and all(v["knx"] for v in snap["valves"])
     head, data = rows(cfgdir)
-    assert head[-1] == "pv_sudwest" and "V16_schritt" in head and data[-1]["wohnzimmer_elw_fenster"] in ("0", "")
+    assert head[-1] == "bad_elw_grund" and "pv_sudwest" in head and "V16_schritt" in head and data[-1]["wohnzimmer_elw_fenster"] in ("0", "")
     assert data[-1]["V4_anteil"] == "1,00" and data[-1]["V2_anteil"] == "0,29"
 
 
@@ -1323,7 +1326,7 @@ async def test_window_contact_pauses_the_elw(hass: HomeAssistant, cfgdir, hass_s
     assert snap["wohnzimmer_elw"]["window"] is True and snap["thea"]["window"] is None
     assert rows(cfgdir)[1][-1]["wohnzimmer_elw_fenster"] == "1"
     hass.states.async_set(roof, "off")
-    t = await run(mgr, hass, t, 60, freezer=freezer)
+    t = await run(mgr, hass, t, 30, freezer=freezer)
     assert mgr.airing("wohnzimmer_elw")                                        # zu, aber noch kalt
     set_ist(hass, "wohnzimmer_elw", 21.9)
     t = await run(mgr, hass, t, 10, freezer=freezer)
@@ -1504,15 +1507,14 @@ async def test_062_short_airing_forecast_step_and_zone_trim(hass: HomeAssistant,
     fc = mgr.data["forecast"]
     assert fc["6"] == 3.5 and fc["24"] == -1.0 and fc["min24"] == -1.0
     head, data = rows(cfgdir)
-    assert head[-1] == "pv_sudwest" and "V16_schritt" in head and data[-1]["prognose_aussen_12h"] == "2,0" and data[-1]["pv_prognose_morgen"] == "5,4"
+    assert head[-1] == "bad_elw_grund" and "pv_sudwest" in head and "V16_schritt" in head and data[-1]["prognose_aussen_12h"] == "2,0" and data[-1]["pv_prognose_morgen"] == "5,4"
     # letzter Schritt je Ventil
     step = mgr.data["step"]["11"]
     assert step["d"] > 0 and data[-1]["V11_schritt"] == f"+{step['d']}"
     assert {v["id"]: v for v in mgr.snapshot()["valves"]}[11]["step"]["d"] == step["d"]
-    # Zone: der wärmere Raum bekommt weniger Anteil
-    trim = mgr.data["auto"]["eg_offen"]["trim"]
-    assert trim["diele_wohnzimmer"] < 1.0 < trim["wohnzimmer"]
-    assert mgr.share(1) < 0.19 and mgr.share(14) > 0.74
+    # Zone (ab 0.6.6): der Fühler Wohnzimmer führt, die Verteilung bleibt wie im Abgleich
+    assert mgr.data["auto"]["eg_offen"]["trim"] == {}
+    assert mgr.data["auto"]["eg_offen"]["ist"] == 21.9 and "Fühler Wohnzimmer" in mgr.data["auto"]["eg_offen"]["why"]
     # Stoßlüften: Fenster 10 min offen, Raum fällt kaum -> nach dem Schließen gleich vorbei
     hass.states.async_set(roof, "on")
     t = await run(mgr, hass, t, 10, freezer=freezer)
@@ -1639,3 +1641,266 @@ async def test_064_min_step_skips_tiny_moves(hass: HomeAssistant, cfgdir, hass_s
     before = {v: mgr.pct(v) for v in VALVES}
     t = await run(mgr, hass, t, 120, freezer=freezer)
     assert all(mgr.pct(v) == before[v] for v in VALVES)                # kein Zappeln bei kleiner Abweichung
+
+
+# ---------------------------------------------------------------- 0.6.6: nichts bleibt hängen, kein Unterschwingen
+
+ELW = "wohnzimmer_elw"
+
+
+async def elw_setup(hass, hass_storage, freezer, pcts=(17.0, 17.0, 29.0), u=0.0, base=0.57, ist=20.9):
+    """ELW wie am 13.12. morgens: Kennlinien aus dem Betrieb, Ventile am Anschlag, Wirkung rechnerisch auf 0."""
+    from custom_components.fbh_smart_balance.control import Curve
+
+    storage_050(hass_storage)
+    knx_backend(hass, {e: 50.0 for e in KNX_DEFAULT.values()} | {REG7: 41.0, REG13: 50.0})
+    for e in WINDOWS[ELW]:
+        hass.states.async_set(e, "off")
+    _, mgr = await setup(hass, preset=True)
+    mgr.settings["auto_learn"] = False
+    mgr._probe_tick = lambda now: None                       # Tastschritte stören diese Tests nur
+    mgr.set_safety({"min_total": 0})
+    for r in ROOMS:
+        set_ist(hass, r["slug"], mgr.data["soll"][r["slug"]])
+    set_ist(hass, ELW, ist)                                   # von Anfang an: sonst sieht der Sprung wie Lüften aus
+    t = dt_util.utcnow()
+    freezer.move_to(t)
+    t = await run(mgr, hass, t, 10, freezer=freezer)          # Startwerte sind gesendet, die Automatik läuft
+    assert ELW in mgr.data["auto"], sorted(mgr.data["auto"])
+    mgr.data["vcurve"]["3"] = {"active": Curve(5, 45, 0.30, "Betrieb", 0.0).as_dict()}
+    mgr.data["vcurve"]["4"] = {"active": Curve(29, 50, 0.5, "Betrieb", 0.01).as_dict()}
+    mgr.settings["min_pct"] = {"2": 17, "3": 17, "4": 25}
+    for v, p in zip((2, 3, 4), pcts):
+        hass.states.async_set(KNX_DEFAULT[v], str(p))
+        mgr.data["knx_set"][str(v)] = p
+        mgr.data["knx_last"][str(v)] = p
+    mgr.data["auto"][ELW].update({"on": True, "u": u, "base": base, "base_t": t.isoformat(), "acc": [0.0, 0, 0],
+                                  "last": (t - timedelta(hours=15)).isoformat(), "last_dir": -1})
+    mgr.set_soll(ELW, 22.0)
+    mgr.data["auto"][ELW].update({"u": u, "last": (t - timedelta(hours=15)).isoformat(), "last_dir": -1})
+    set_ist(hass, ELW, ist)
+    return mgr, t
+
+
+async def test_066_cold_room_at_the_stop_is_not_stuck(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    """13.12.: Wirkung 0 %, Raum 1,1 K zu kalt. Der erste Schritt (+2 %) war zu klein und verfiel jedes Mal."""
+    mgr, t = await elw_setup(hass, hass_storage, freezer)
+    t = await run(mgr, hass, t, 50, freezer=freezer)
+    assert mgr.pct(4) >= 32                                              # kleinster Schritt, den der Antrieb fährt
+    assert "Wohnzimmer ELW" == logs(mgr, "Automatik")[-1]["raum"] and not logs(mgr, "Lüften")
+    assert logs(mgr, "Automatik")[-1]["text"].startswith("Trend: Raum 20,90 °C")
+    first = mgr.pct(4)
+    t = await run(mgr, hass, t, 50, freezer=freezer)
+    assert mgr.pct(4) > first                                            # zu kalt: nächster Schritt schon nach 45 min
+    t = await run(mgr, hass, t, 5 * 60, freezer=freezer)
+    assert mgr.pct(4) >= 50 and mgr.pct(2) >= 45 and mgr.pct(3) >= 40    # geht bis ganz auf, Grundstellung bremst nicht
+    assert "voll offen" in mgr.data["auto"][ELW]["why"]
+    assert not [e for e in logs(mgr, "Auffällig") if "erzwungen" in e["text"]]   # der Wächter wurde nicht gebraucht
+    head, data = rows(cfgdir)
+    assert "voll offen" in data[-1]["wohnzimmer_elw_grund"]              # der Grund steht im Protokoll
+
+
+async def test_066_catch_after_a_high_from_outside(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    """Sonne hebt den Raum, die Ventile drosseln. Fällt er wieder, geht es zurück, bevor er unter Soll liegt."""
+    mgr, t = await elw_setup(hass, hass_storage, freezer, pcts=(19.0, 17.0, 50.0), u=0.77, base=0.77, ist=22.0)
+    st = mgr.data["auto"][ELW]
+    t = await run(mgr, hass, t, 150, freezer=freezer)                    # steht ruhig am Soll: Stellung gemerkt
+    assert st["steady"][0] == 0.77 and mgr.pct(4) == 50
+    for temp in (22.4, 22.8, 23.2, 23.3, 23.3, 23.3):                    # Sonne
+        set_ist(hass, ELW, temp)
+        t = await run(mgr, hass, t, 60, freezer=freezer)
+    assert mgr.pct(4) < 40 and st["ep"]["ext"] and st["ep"]["peak"] >= 1.2
+    low = mgr.pct(4)
+    acc = list(st["acc"])
+    for temp in (23.1, 22.9, 22.7, 22.5):                                # fällt 0,2 K je 30 min
+        set_ist(hass, ELW, temp)
+        t = await run(mgr, hass, t, 30, freezer=freezer)
+    assert mgr.pct(4) == 50 and mgr.pct(4) > low                         # zurück, obwohl noch 0,5 K über Soll
+    catch = [e for e in logs(mgr, "Automatik") if e["text"].startswith("Abfang")]
+    assert len(catch) == 1 and "nach dem Hoch" in catch[0]["text"]
+    assert st["ep"]["ext"] is False                                      # ein Rücksprung je Hoch, danach kein zweiter
+    assert st["acc"][:2] == acc[:2]                                      # Grundstellung hat aus dem Hoch nichts gelernt
+    assert st["base"] == 0.77
+    set_ist(hass, ELW, 22.2)
+    t = await run(mgr, hass, t, 6 * 60, freezer=freezer)
+    assert len([e for e in logs(mgr, "Automatik") if e["text"].startswith("Abfang")]) == 1   # kein Hin und Her
+
+
+async def test_066_no_catch_when_the_heating_itself_overshot(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    """Ein Hoch kurz nach einem Öffnungsschritt kommt von der Heizung: kein Sprung zurück, sonst pendelt der Raum."""
+    mgr, t = await elw_setup(hass, hass_storage, freezer, pcts=(19.0, 17.0, 50.0), u=0.77, base=0.77, ist=22.0)
+    st = mgr.data["auto"][ELW]
+    st.update({"last": (t - timedelta(minutes=60)).isoformat(), "last_dir": 1})
+    for temp in (22.5, 22.9, 22.9, 22.9, 22.9):
+        set_ist(hass, ELW, temp)
+        t = await run(mgr, hass, t, 60, freezer=freezer)
+    assert st["ep"]["ext"] is False and mgr.pct(4) < 50
+    for temp in (22.7, 22.5, 22.3, 22.1):
+        set_ist(hass, ELW, temp)
+        t = await run(mgr, hass, t, 30, freezer=freezer)
+    assert not [e for e in logs(mgr, "Automatik") if e["text"].startswith("Abfang")]
+
+
+async def test_066_airing_without_contact_ends_after_45_min(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    """13.12. 00:40: Sturz um 1,3 K ohne offenen Kontakt sperrte die Automatik 6 h, mit den Ventilen am Anschlag."""
+    mgr, t = await elw_setup(hass, hass_storage, freezer, pcts=(17.0, 17.0, 29.0), u=0.0, base=0.77, ist=22.6)
+    st = mgr.data["auto"][ELW]
+    st["steady"] = [0.77, t.isoformat()]
+    t = await run(mgr, hass, t, 30, freezer=freezer)
+    assert mgr.pct(4) == 29                                              # über Soll: bleibt gedrosselt
+    set_ist(hass, ELW, 21.3)
+    t = await run(mgr, hass, t, 20, freezer=freezer)
+    assert mgr.airing(ELW) and mgr.pct(4) == 50                          # Lüften, aber nicht am Anschlag stehen bleiben
+    assert "damit der Raum nicht auskühlt" in logs(mgr, "Automatik")[-1]["text"]
+    t = await run(mgr, hass, t, 40, freezer=freezer)
+    assert not mgr.airing(ELW) and "die Automatik regelt wieder" in logs(mgr, "Lüften")[-1]["text"]
+    t = await run(mgr, hass, t, 3 * 60, freezer=freezer)
+    assert mgr.pct(2) > 19 and "Lüften" not in st["why"]                 # und sie regelt wirklich weiter
+
+
+async def test_066_open_window_contact_keeps_the_valves(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    mgr, t = await elw_setup(hass, hass_storage, freezer, pcts=(17.0, 17.0, 29.0), u=0.0, base=0.77, ist=22.6)
+    mgr.data["auto"][ELW]["steady"] = [0.77, t.isoformat()]
+    t = await run(mgr, hass, t, 30, freezer=freezer)
+    hass.states.async_set(WINDOWS[ELW][0], "on")
+    set_ist(hass, ELW, 20.0)
+    t = await run(mgr, hass, t, 4 * 60, freezer=freezer)
+    assert mgr.airing(ELW) and mgr.pct(4) == 29                          # Fenster offen: nicht hinausheizen
+
+
+async def test_066_actuator_that_never_confirms_does_not_block(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    mgr, t = await elw_setup(hass, hass_storage, freezer)
+    mgr.data["knx_set"]["4"] = 25.0                                      # gesendet 25, der Aktor meldet 29
+    mgr._send_pct = lambda v, p: mgr.data["knx_set"].__setitem__(str(v), p) if v != 4 else None
+    t = await run(mgr, hass, t, 25, freezer=freezer)
+    assert "Wartet auf die Bestätigung" in mgr.data["auto"][ELW]["why"]
+    t = await run(mgr, hass, t, 30, freezer=freezer)
+    assert mgr.data["knx_set"]["4"] == 29.0
+    assert any("rechnet mit 29 % weiter" in e["text"] for e in logs(mgr, "Auffällig"))
+    assert "Bestätigung" not in mgr.data["auto"][ELW]["why"]
+
+
+async def test_066_no_heating_signal_for_hours_does_not_block(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    mgr, t = await elw_setup(hass, hass_storage, freezer)
+    hass.states.async_set(DEFAULT_HEATING, "unavailable")
+    t = await run(mgr, hass, t, 150, freezer=freezer)
+    assert mgr.pct(4) == 29 and "Kein Heizbetrieb" in mgr.data["auto"][ELW]["why"]
+    t = await run(mgr, hass, t, 60, freezer=freezer)
+    assert mgr.pct(4) >= 32 and any("kein Heizbetrieb gemeldet" in e["text"] for e in logs(mgr, "Auffällig"))
+
+
+async def test_066_watchdog_forces_a_step(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    mgr, t = await elw_setup(hass, hass_storage, freezer, pcts=(19.0, 17.0, 41.0), u=0.57, base=0.57, ist=21.5)
+    st = mgr.data["auto"][ELW]
+    st.update({"last": t.isoformat(), "last_dir": 1, "stuck": (t - timedelta(hours=5)).isoformat()})
+    hass.states.async_set(ROOM_BY_SLUG[ELW]["temp"], "21.5")
+    mgr._room_trend = lambda slug, minutes=120: 0.0
+    import custom_components.fbh_smart_balance.manager as mod
+    old = mod.COLD_STEP_MIN
+    mod.COLD_STEP_MIN = 600                                              # eine Wartezeit, die zu lange dauert
+    try:
+        t = await run(mgr, hass, t, 35, freezer=freezer)
+        assert any("erzwungen" in e["text"] for e in logs(mgr, "Auffällig")) and mgr.pct(4) > 41
+    finally:
+        mod.COLD_STEP_MIN = old
+
+
+async def test_066_error_in_one_room_does_not_stop_the_others(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    mgr, t = await elw_setup(hass, hass_storage, freezer)
+    real = mgr._lead
+
+    def broken(unit, since):
+        if unit == "thea":
+            raise ZeroDivisionError("kaputt")
+        return real(unit, since)
+
+    mgr._lead = broken
+    t = await run(mgr, hass, t, 50, freezer=freezer)
+    assert mgr.pct(4) >= 32                                              # die ELW regelt trotzdem
+    assert any("Fehler in der Automatik" in e["text"] and e["raum"] == "Thea" for e in logs(mgr, "Auffällig"))
+    assert "Fehler" in mgr.data["auto"]["thea"]["why"]
+
+
+async def test_066_zone_follows_the_living_room_sensor(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    mgr, t = await elw_setup(hass, hass_storage, freezer, ist=22.0)
+    st = mgr.data["auto"]["eg_offen"]
+    set_ist(hass, "wohnzimmer", 22.0)
+    set_ist(hass, "diele_wohnzimmer", 20.6)                              # Diele viel kälter: zählt nicht
+    before = {v: mgr.pct(v) for v in (1, 8, 12, 14, 16)}
+    t = await run(mgr, hass, t, 90, freezer=freezer)
+    assert st["ist"] == 22.0 and "Fühler Wohnzimmer" in st["why"]
+    assert {v: mgr.pct(v) for v in before} == before
+    hass.states.async_set(ROOM_BY_SLUG["wohnzimmer"]["temp"], "unavailable")
+    t = await run(mgr, hass, t, 60, freezer=freezer)
+    assert st["ist"] == 20.6 and "Fühler Diele Wohnzimmer" in st["why"]  # fällt der Fühler aus, springt die Diele ein
+    snap = {r["slug"]: r for r in mgr.snapshot()["rooms"]}
+    assert snap["wohnzimmer"]["unit"] == "eg_offen"
+
+
+async def test_066_effect_lookup_never_exceeds_the_valves(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    from custom_components.fbh_smart_balance.control import Curve, plan_pcts
+
+    mgr, t = await elw_setup(hass, hass_storage, freezer)
+    curves = {2: Curve(5, 50, 1.0), 3: Curve(5, 45, 0.30), 4: Curve(29, 50, 0.5), 13: Curve(5, 50, 1.0)}
+    mins = {2: 17.0, 3: 17.0, 4: 25.0, 13: 40.0}
+    shares = {v: mgr.share(v) for v in curves}
+    weights = {v: mgr.weight(v) for v in curves}
+    for cur in ({2: 17.0, 3: 17.0, 4: 29.0}, {2: 19.0, 3: 17.0, 4: 41.0}, {2: 50.0, 3: 45.0, 4: 50.0}, {13: 41.0},
+                {13: 40.0}, {2: 30.0, 3: 29.0, 4: 50.0}):
+        sub = {k: {v: d[v] for v in cur} for k, d in (("c", curves), ("m", mins), ("s", shares), ("w", weights))}
+        u = mgr._u_for(cur, sub["c"], sub["m"], sub["s"], sub["w"])
+        plan = plan_pcts(u, sub["c"], sub["m"], cur, sub["s"], sub["w"])
+        assert sum(plan.values()) <= sum(cur.values()) + 0.5 and 0.0 <= u <= 1.0
+
+
+async def test_066_elw_two_days_closed_loop(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    """Zwei Tage wie 12./13.12. gegen ein einfaches Raummodell: Sonne, abends belegt, Sturz um 00:40, wieder Sonne.
+
+    Geprüft wird nicht die Temperatur auf das Zehntel, sondern dass die Automatik nie gedrosselt stehen bleibt,
+    während der Raum unter Soll liegt, und dass sie dabei nicht ins Pendeln kommt.
+    """
+    from custom_components.fbh_smart_balance.control import unit_u
+
+    mgr, t = await elw_setup(hass, hass_storage, freezer, pcts=(19.0, 17.0, 50.0), u=0.77, base=0.77, ist=21.6)
+    q = {2: 0.66, 3: 0.64, 4: 2.68}
+
+    def real():
+        return unit_u([(q[v], mgr.vcurve(v).u(mgr.pct(v))) for v in q]) or 0.0
+
+    floor = unit_u([(q[2], mgr.vcurve(2).u(17)), (q[3], mgr.vcurve(3).u(17)), (q[4], mgr.vcurve(4).u(29))])
+    t_min, t_open = 20.85, 21.70
+    slab, d = 21.6, 0.0
+    hist = [real()] * 7
+    cold_closed, temps, start = 0, [], t
+    for k in range(52 * 12):
+        h = 6.0 + k / 12
+        hh = h % 24
+        sun = 0.62 * (4 * ((hh - 9) / 7.5) * (1 - (hh - 9) / 7.5)) ** 0.7 if 9 <= hh <= 16.5 else 0.0
+        guests = 0.42 if 17.0 <= h < 24.67 else 0.0
+        hist.append(real())
+        x = max(0.0, min(1.0, (hist[-7] - floor) / (1 - floor)))
+        slab += ((t_min + (t_open - t_min) * x) - slab) / 12 / 3.0
+        d += (-d / 3.5 + sun + guests) / 12
+        if k == int((24.67 - 6) * 12):
+            d *= 0.25                                                    # Tür oder Fenster ohne Kontakt
+        temp = slab + d
+        set_ist(hass, ELW, round(temp, 1))
+        t += timedelta(minutes=5)
+        freezer.move_to(t)
+        await mgr.async_sample(t)
+        await hass.async_block_till_done()
+        temps.append(temp)
+        if temp < 21.9 and real() < 0.5:
+            cold_closed += 1
+    auto = [e for e in logs(mgr, "Automatik") if e["raum"] == "Wohnzimmer ELW" and e["t"] > start.isoformat()]
+    steps = [e for e in auto if "Stellwert" in e["text"] or "zurück auf" in e["text"]]
+    catches = [e for e in auto if e["text"].startswith("Abfang")]
+    night = temps[int((24.67 - 6) * 12) + 12: int((33 - 6) * 12)]        # 01:40 bis 09:00
+    print("LOOP", f"gedrosselt+kalt {cold_closed / 12:.1f} h, Schritte {len(steps)}, Abfang {len(catches)}, "
+                  f"Nacht min {min(night):.2f} Mittel {sum(night) / len(night):.2f}, max {max(temps):.2f}, "
+                  f"Grundstellung {mgr.data['auto'][ELW]['base']:.2f}")
+    assert cold_closed / 12 <= 1.0                                       # 0.6.5: über 6 h
+    assert len(steps) <= 30 and len(catches) <= 3
+    assert min(night) >= 21.3 and sum(night) / len(night) >= 21.5
+    assert mgr.data["auto"][ELW]["base"] >= 0.77                         # aus dem Hoch nichts Falsches gelernt
+    assert not [e for e in logs(mgr, "Auffällig") if "erzwungen" in e["text"]]
