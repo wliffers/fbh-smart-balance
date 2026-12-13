@@ -1,0 +1,258 @@
+"""Constants and house-specific defaults for FBH Smart Balance (Südwall 84)."""
+from __future__ import annotations
+
+DOMAIN = "fbh_smart_balance"
+VERSION = "0.6.5"
+
+CONF_VL = "vl_entity"
+CONF_OUTDOOR = "outdoor_entity"
+CONF_HEATING = "heating_entity"
+
+DEFAULT_VL = "sensor.wh_warmepumpe_evoblock_vorlauftemperatur_prazise_summenvorlauf_b7"
+DEFAULT_OUTDOOR = "sensor.wh_system_evoblock_aussentemperatur"
+DEFAULT_HEATING = "sensor.wh_warmepumpe_evoblock_betrieb"
+
+PANEL_URL_PATH = "fbh-balance"
+PANEL_ELEMENT = "fbh-balance-panel"
+PANEL_TITLE = "FBH Balance"
+PANEL_ICON = "mdi:heating-coil"
+
+SAMPLE_MINUTES = 5          # Messintervall
+DATA_LOG_MINUTES = 5        # Messzeile im Protokoll
+LOG_KEEP = 400              # Einträge im Speicher für die Anzeige (CSV behält alles)
+FILE_DIR = "fbh_smart_balance"
+FILE_LOG = "protokoll.csv"  # eine Datei: Ereignisse und Messwerte
+
+STEP_DEG = 22.5             # Schrittweite der Empfehlungen
+FINE_DEG = 11.25            # halbe Raste: feinste Stellung, die eingetragen werden kann
+BAND_START = 292.5          # bis hierhin sind alle Ventile praktisch offen (gemessen 06./07.12.2026)
+DEFAULT_CLOSE = 360.0       # Annahme Schließpunkt, bis er je Ventil gemessen ist
+OPEN_MAX = 292.5            # bis hierhin gilt ein Ventil als offen (Vergleichswert für die Spreizung)
+AMB_DEFAULT = 20.0          # Rücklauf eines geschlossenen Kreises (Temperatur am Verteiler)
+
+AIR_DROP_K = 0.5            # so schnell fällt ein Raum nur beim Lüften ...
+AIR_WINDOW_MIN = 20         # ... innerhalb dieser Zeit
+AIR_RECOVER_K = 0.2         # bis auf diesen Abstand zum Wert vor dem Lüften zurück = vorbei
+AIR_MAX_HOURS = 6.0         # spätestens dann wird wieder gemessen (ab 0.6.0: 6 h statt 2 h)
+WINDOW_DEBOUNCE_MIN = 2      # Fensterkontakt: so lange offen = Lüften
+PROBE_IDLE_H = 3            # Tastschritt: so lange muss ein Raum unverändert stehen
+PROBE_STEP_MIN = 90         # ... so lange bleibt jede der zwei Stufen
+PROBE_EVERY_H = 12          # ... frühestens so oft je Raum oder Zone
+PROBE_PARALLEL = 4          # ... so viele Räume gleichzeitig
+PROBE_STEP_PCT = 5          # ... um so viele Prozentpunkte
+PROBE_MAX_DEV_K = 0.3       # ... nur wenn der Raum so nah am Soll ist (0.6.5: enger, kein Tasten bei Abweichung)
+PROBE_ABORT_K = 0.5         # ... Abbruch, wenn er sich so weit entfernt (0.6.5: früher abbrechen)
+PASSIVE_LEVELS = 3          # so viele Stufen braucht die Kennlinie aus dem Betrieb
+FAST_DEV_K = 0.5            # so weit daneben und nicht auf dem Weg zum Soll: schneller und größer nachstellen
+FAST_STEP_MIN = 60          # ... nächster Schritt in dieselbe Richtung schon nach so vielen Minuten
+FAST_STEP_FACTOR = 1.5      # ... Schrittweite mal so viel
+AIR_SHORT_K = 0.3           # Stoßlüften: so wenig gefallen = nach dem Schließen gleich wieder regeln
+ZONE_TRIM_PER_K = 0.4       # Zone: je Kelvin wärmer als der Zonenschnitt bekommt ein Raum so viel weniger Anteil
+ZONE_TRIM_MIN = 0.6
+ZONE_TRIM_MAX = 1.4
+BASE_DAY_MAX_FAR = 0.20     # Grundstellung: so viel je Tag, wenn die Automatik dauerhaft weit daneben korrigiert
+BASE_FAR = 0.20
+SAFETY_MIN_TOTAL = 30       # mit hydraulischer Weiche hat die Wärmepumpe ihren eigenen Durchfluss
+WEATHER_ENTITY = "weather.forecast_home"
+FORECAST_HOURS = (3, 6, 12, 24)
+PV_FORECAST = [("pv_prognose_heute", "sensor.solcast_pv_forecast_prognose_heute"),
+               ("pv_prognose_morgen", "sensor.solcast_pv_forecast_prognose_morgen")]
+ACT_BAND_K = 0.3            # messen/loggen ab 0,1 K, aber erst ab hier wirklich stellen (ruhigere Regelung)
+MIN_STEP_PCT = 3.0         # kleiner als das wird ein Ventil nicht verfahren (schont die thermischen Antriebe)
+OVERSHOOT_LOOK_H = 3.0     # Trend so weit vorausgedacht, damit die Automatik vor dem Soll bremst
+BASE_INTERVAL_FAST_H = 6   # Grundstellung früher nachziehen, wenn die Korrektur dauerhaft am Anschlag hängt
+BASE_SAT_FRAC = 0.7        # ... so groß muss der Anteil der Prüfungen am Anschlag sein
+FOREIGN_MIN_PCT = 5.0       # fremdbeheizte Räume dürfen bis hierher schließen (kein Dauerdurchfluss)
+PASSIVE_SETTLE_MIN = 45     # Lernen im Betrieb: so lange muss ein Stellwert stehen, bevor seine Messwerte zählen
+PASSIVE_MIN_N = 6           # ... und so viele ruhige Messungen braucht eine Stufe
+PASSIVE_CHECK_H = 6         # ... so oft wird daraus eine Kennlinie gerechnet
+DEFROST_DROP_K = 3.0        # Vorlauf so weit unter dem Üblichen = Abtauung, Messwert zählt nicht
+EVAL_MEAN_MIN = 60          # "Jetzt bewerten" nimmt das Mittel dieser Zeit
+EVAL_HOURS = 6              # eine Messphase wird nach den letzten Stunden bewertet, nicht nach dem 24-h-Mittel
+TREND_MIN = 0.03            # K/h: bewegt sich der Raum noch so schnell auf Soll zu, wird die Bewertung verschoben
+TREND_WAIT_HOURS = 2        # ... um diese Zeit
+TREND_MAX_WAITS = 12        # ... höchstens so oft
+STEADY_K = 0.3              # Rücklauf gilt als ruhig, wenn er sich in 30 min um weniger ändert
+CURVE_HINT_ROOMS = 2        # so viele Räume mit offenen Ventilen zu kalt = Hinweis auf die Heizkurve
+LEARN_STEADY_K = 0.1        # Lernlauf: Spreizung gilt als ruhig, wenn sich ihr Mittel so wenig ändert ...
+LEARN_WINDOW_MIN = 15       # ... zwischen zwei aufeinanderfolgenden Fenstern dieser Länge
+HIST_KEEP_HOURS = 240       # Stundenwerte für das Raummodell (10 Tage)
+AUTO_CHECK_MIN = 15         # Automatik prüft so oft
+AUTO_HOLD_HOURS = 4         # nach einem Handeingriff pausiert die Automatik so lange
+RESEND_MIN = 15             # Stellwerte so oft neu senden (für den Notbetrieb im Aktor)
+BASE_INTERVAL_H = 24        # Grundstellung höchstens so oft anpassen
+BASE_MIN_CHECKS = 48        # ... und nur mit so vielen Prüfungen im Heizbetrieb seitdem (48 × 15 min = 12 h)
+BASE_DAY_MAX = 0.10         # ... um höchstens so viel Wirkung je Anpassung
+TREND_SAME_DIR_MIN = 180    # Trend-Modus: noch ein Schritt in dieselbe Richtung frühestens nach so vielen Minuten
+TREND_OTHER_DIR_MIN = 120   # ... ein Schritt zurück frühestens nach so vielen
+TREND_TURN_K = 0.03         # K/h: bewegt sich der Raum schon so schnell Richtung Soll, kein weiterer Schritt
+CURVE_CHECK_H = 24          # Kennlinien aus der Raumreaktion so oft prüfen
+EVAL_DAY_HOURS = 24         # Heizkurve: Mittel über so viele Stunden
+EVAL_DAY_MIN_HOURS = 12     # ... davon mindestens so viele mit Heizbetrieb je Raum
+DEFAULT_PV = "sensor.gesamt_pv_erzeugniss"
+
+DEFAULT_SETTINGS: dict = {
+    "travel_deg": 630.0,        # Stellweg: Stift berührt (offen) bis Anschlag = 1 U + 270°
+    "q_open": 2.3,              # l/min eines ganz offenen Ventils (nur für die Startstellung)
+    "tolerance": 0.3,           # K
+    "phase_hours": 24.0,        # Mindestdauer einer Messphase
+    "phase_heating_hours": 12.0,  # davon Stunden mit Heizbetrieb
+    "excluded": [8, 12],        # nur für Handventile; mit Stellantrieben (ab 0.6.0) wird jeder Kreis geregelt
+    "foreign": [],              # Räume mit Fremdwärme (Durchleitungen, Geräte)
+    "keep_flow": True,          # Kreise nie ganz schließen: letzter Schritt bleibt eine halbe Raste vor zu
+    "pv_entity": "",            # optional: PV-Leistung oder Einstrahlung für das Protokoll
+    "knx": {},                  # Ventil -> Regler in Home Assistant (number.…), der den Stellantrieb in % stellt
+    "min_pct": {},              # Ventil -> eigener Mindest-Stellwert, sonst aus dem Abgleich
+    "learn_steps": [100, 70, 50, 30],  # Lernlauf: Stellwerte in dieser Reihenfolge
+    "learn_min": 60,            # Minuten Heizbetrieb je Stufe mindestens
+    "learn_max": 120,           # ... und höchstens, wenn der Rücklauf nicht zur Ruhe kommt
+    "auto_learn": True,         # jedes Ventil ohne gelernte Kennlinie bekommt von selbst einen Lernlauf
+    "windows": {},              # Raum -> Fensterkontakte (binary_sensor.…), leer = Vorgabe aus WINDOWS
+    "leitraum": "",             # Raum oder Zone, deren Grundstellung immer ganz offen bleibt ("" = keiner)
+    "safety": {                 # gilt für Automatik, Lernlauf und Stellwerte aus der App
+        "min_total": 50.0,      # geschätzter Gesamtdurchfluss nie unter so viel % der Auslegung (eigene Grenze)
+        "flow_entity": "",      # optional: Volumenstrom der Wärmepumpe in Home Assistant
+        "flow_min": None,       # ... und die Grenze dafür (Einheit wie der Sensor, Herstellerwert)
+    },
+}
+
+# Gemessene Schließpunkte (Test 06.12.2026). Weitere lernt die App selbst.
+CLOSE_SEED: dict[int, float] = {6: 315.0}
+
+# Spreizung je Kreis bei offenem Ventil, als Abstand zum Mittel aller offenen Kreise (K).
+# Startwerte aus der Nacht 05./06.12.2026, werden laufend nachgeführt.
+SPREAD_OFFSET_SEED: dict[int, float] = {
+    1: 0.0, 2: -0.2, 3: -0.7, 4: -0.1, 5: -1.1, 6: 0.2, 7: 0.4, 8: 0.1,
+    9: -0.1, 10: 0.0, 11: -1.8, 12: 2.3, 13: 2.8, 14: 0.8, 15: 0.3, 16: 0.2,
+}
+
+# Ventile V1–V16 von links nach rechts. Rücklauffühler S01–S16 sitzen am gleichen Ventil.
+# q = Durchfluss laut hydraulischem Abgleich v2 (l/min), None = kein Wert.
+VALVES: dict[int, dict] = {
+    1: {"schild": "1 Essen", "room": "diele_wohnzimmer", "q": 0.43, "rl": "sensor.esphome_fbh_rl_s01_diele_wohnzimmer"},
+    2: {"schild": "2 Wohnen I", "room": "wohnzimmer_elw", "q": 0.66, "rl": "sensor.esphome_fbh_rl_s02_wohnzimmer_elw"},
+    3: {"schild": "2 Wohnen I", "room": "wohnzimmer_elw", "q": 0.64, "rl": "sensor.esphome_fbh_rl_s03_wohnzimmer_elw"},
+    4: {"schild": "4 Wohnen III", "room": "wohnzimmer_elw", "q": 2.68, "rl": "sensor.esphome_fbh_rl_s04_wohnzimmer_elw"},
+    5: {"schild": "12 Bad", "room": "bad_elw", "q": 1.32, "rl": "sensor.esphome_fbh_rl_s05_bad_elw"},
+    6: {"schild": "10 Kind", "room": "buero_fia", "q": 1.55, "rl": "sensor.esphome_fbh_rl_s06_buro_fia"},
+    7: {"schild": "11 Kind", "room": "thea", "q": 1.55, "rl": "sensor.esphome_fbh_rl_s07_thea"},
+    8: {"schild": "9 Diele", "room": "diele_wohnzimmer", "q": 0.08, "rl": "sensor.esphome_fbh_rl_s08_diele_wohnzimmer"},
+    9: {"schild": "7 Eltern II", "room": "schlafzimmer", "q": 0.78, "rl": "sensor.esphome_fbh_rl_s09_schlafzimmer"},
+    10: {"schild": "6 Eltern I", "room": "schlafzimmer", "q": 0.78, "rl": "sensor.esphome_fbh_rl_s10_schlafzimmer"},
+    11: {"schild": "8 Bad", "room": "badezimmer", "q": 2.22, "rl": "sensor.esphome_fbh_rl_s11_badezimmer"},
+    12: {"schild": "13 Wohnen I", "room": "wohnzimmer", "q": 2.27, "rl": "sensor.esphome_fbh_rl_s12_wohnzimmer"},
+    13: {"schild": "5 Küche", "room": "kueche", "q": 2.44, "rl": "sensor.esphome_fbh_rl_s13_kuche"},
+    14: {"schild": "14 Wohnen II", "room": "wohnzimmer", "q": 1.70, "rl": "sensor.esphome_fbh_rl_s14_wohnzimmer"},
+    15: {"schild": "9 Diele", "room": "diele_og", "q": None, "rl": "sensor.esphome_fbh_rl_s15_diele_og"},
+    16: {"schild": "1 Essen", "room": "wohnzimmer", "q": 0.43, "rl": "sensor.esphome_fbh_rl_s16_wohnzimmer"},
+}
+
+# Regler in Home Assistant je Stellantrieb (KNX number, Prozent). Fest hinterlegt, nichts einzustellen.
+KNX_NAMES: dict[int, str] = {
+    1: "v1_diele_wz", 2: "v2_wz_elw", 3: "v3_wz_elw", 4: "v4_wz_elw", 5: "v5_bad_elw", 6: "v6_buro_fia",
+    7: "v7_thea", 8: "v8_diele_wz", 9: "v9_schlafen", 10: "v10_schlafen", 11: "v11_bad", 12: "v12_wohnzimmer",
+    13: "v13_kuche", 14: "v14_wohnzimmer", 15: "v15_diele_og", 16: "v16_wohnzimmer",
+}
+KNX_DEFAULT: dict[int, str] = {v: f"number.{n}_stellgrosse" for v, n in KNX_NAMES.items()}
+
+# Fensterkontakte: offen = Lüften, die Werte des Raums zählen nicht. Beide ELW-Kontakte wirken auf beide ELW-Räume
+# (offener Grundriss). Der Kontakt im Schlafbereich der ELW zählt bewusst nicht.
+_ELW_WINDOWS = [
+    "binary_sensor.hmip_shutter_contact_tur",
+    "binary_sensor.hmip_fenster_und_turkontakt_dachfenster_elw_tur",
+]
+WINDOWS: dict[str, list[str]] = {"wohnzimmer_elw": list(_ELW_WINDOWS), "bad_elw": list(_ELW_WINDOWS)}
+
+ROOMS: list[dict] = [
+    {"slug": "wohnzimmer", "name": "Wohnzimmer", "valves": [12, 14, 16],
+     "temp": "sensor.hmip_wandthermostat_wohnzimmer_temperature"},
+    {"slug": "diele_wohnzimmer", "name": "Diele Wohnzimmer", "valves": [1, 8],
+     "temp": "sensor.hmip_temperatur_und_luftfeuchtigkeitssensor_diele_wozi_temperature"},
+    {"slug": "kueche", "name": "Küche", "valves": [13],
+     "temp": "sensor.hmip_wandthermostat_kuche_temperature"},
+    {"slug": "schlafzimmer", "name": "Schlafzimmer", "valves": [9, 10],
+     "temp": "sensor.hmip_temperatur_und_luftfeuchtigkeitssensor_schlafzimmer_temperature"},
+    {"slug": "badezimmer", "name": "Badezimmer", "valves": [11],
+     "temp": "sensor.hmip_wandthermostat_badezimmer_temperature"},
+    {"slug": "buero_fia", "name": "Büro Fia", "valves": [6],
+     "temp": "sensor.hmip_wandthermostat_buro_fia_temperature"},
+    {"slug": "thea", "name": "Thea", "valves": [7],
+     "temp": "sensor.hmip_wandthermostat_katzenwohnzimmer_temperature"},
+    {"slug": "diele_og", "name": "Diele OG", "valves": [15],
+     "temp": "sensor.hmip_temperatur_und_luftfeuchtigkeitssensor_diele_temperature"},
+    {"slug": "wohnzimmer_elw", "name": "Wohnzimmer ELW", "valves": [2, 3, 4],
+     "temp": "sensor.hmip_wandthermostat_wohnzimmer_elw_temperature"},
+    {"slug": "bad_elw", "name": "Bad ELW", "valves": [5],
+     "temp": "sensor.hmip_wall_mounted_thermostat_basic_humidity_temperature"},
+]
+
+ROOM_BY_SLUG = {r["slug"]: r for r in ROOMS}
+
+# Reserve je Raum aus Heizlast (01.10.2026) und Abgleich v2: Normleistung der Fußbodenheizung 50/40 °C geteilt
+# durch die Raumheizlast (Spalte Qhk/Qr). Räume aus mehreren Heizlast-Räumen nach Heizlast gewichtet.
+ROOM_DESIGN: dict[str, dict] = {
+    "wohnzimmer": {"reserve": 1.41, "last": 2760, "quelle": "Wohnzimmer EG 1,3 und halbes Essen 2,1"},
+    "diele_wohnzimmer": {"reserve": 6.15, "last": 452, "quelle": "Diele EG 33,7 und halbes Essen 2,1"},
+    "kueche": {"reserve": 1.1, "last": 751, "quelle": "Küche EG"},
+    "schlafzimmer": {"reserve": 1.7, "last": 1112, "quelle": "Eltern OG"},
+    "badezimmer": {"reserve": 1.1, "last": 679, "quelle": "Bad OG, Auslegung 24 °C"},
+    "buero_fia": {"reserve": 1.4, "last": 1009, "quelle": "Kind rechts"},
+    "thea": {"reserve": 2.0, "last": 804, "quelle": "Kind links"},
+    "diele_og": {"reserve": None, "last": -111, "quelle": "Diele OG: Heizlast negativ, wird von den Nachbarräumen mitgeheizt"},
+    "wohnzimmer_elw": {"reserve": 2.13, "last": 2011, "quelle": "Wohnraum/Küche DG 2,9 und Schlafen DG 1,0"},
+    "bad_elw": {"reserve": 1.1, "last": 810, "quelle": "Bad DG, Auslegung 24 °C",
+                "note": "zusätzlich ein Heizkörper mit Thermostatventil: zwei Wärmequellen"},
+}
+
+# Räume ohne Wand dazwischen: werden als eine Einheit bewertet und geregelt
+ZONES: dict[str, dict] = {
+    "eg_offen": {"name": "Wohnzimmer", "rooms": ["wohnzimmer", "diele_wohnzimmer"],
+                 "reserve": 2.08, "text": "Wohnzimmer, Diele und Essen sind offen zueinander"},
+}
+ZONE_OF: dict[str, str] = {slug: key for key, z in ZONES.items() for slug in z["rooms"]}
+
+# Homematic-Raumregler je Raum: die Wunschtemperatur gilt in beide Richtungen. Die ELW fehlt mit Absicht,
+# dort bleibt die Wunschtemperatur der App (immer 22 °C), ein Dreh am Thermostat ändert nichts.
+CLIMATE: dict[str, str] = {
+    "wohnzimmer": "climate.hmip_wohnzimmer",
+    "diele_wohnzimmer": "climate.hmip_diele_wohnzimmer",
+    "kueche": "climate.hmip_kuche",
+    "schlafzimmer": "climate.hmip_schlafzimmer",
+    "badezimmer": "climate.hmip_badezimmer",
+    "buero_fia": "climate.hmip_buro_fia",
+    "thea": "climate.hmip_katzenwohnzimmer",
+    "diele_og": "climate.hmip_diele",
+}
+
+# Feuchte, wo der Name nicht zum Temperatursensor passt
+HUMIDITY: dict[str, str] = {
+    "wohnzimmer_elw": "sensor.hmip_wall_mounted_thermostat_basic_humidity_humidity_2",
+    "bad_elw": "sensor.hmip_wall_mounted_thermostat_basic_humidity_humidity",
+    "thea": "sensor.hmip_wandthermostat_katzenwohnzimmer_humidity",
+}
+
+# Zusätzliche Messwerte nur für das Protokoll: (Spalte, Sensor, Nachkommastellen). Fehlt ein Sensor, bleibt die Spalte leer.
+EXTRA_SENSORS: list[tuple[str, str, int]] = [
+    ("wp_waermeleistung", "sensor.wh_warmepumpe_evoblock_warmeleistung", 0),
+    ("heizung_strom", "sensor.heizung_gesamtleistung", 0),
+    ("wp_anforderung", "sensor.wh_warmepumpe_evoblock_leistungsanforderung", 0),
+    ("wp_ruecklauf", "sensor.wh_warmepumpe_evoblock_rucklauftemperatur", 1),
+    ("wp_spreizung", "sensor.wh_warmepumpe_evoblock_spreizung", 1),
+    ("wp_vorlauf_soll", "sensor.wh_heizkreis_evoblock_hz_vorlaufsolltemperatur", 1),
+    ("wp_verdampfung", "sensor.wh_warmepumpe_evoblock_verdampfungstemperatur", 1),
+    ("wp_warmwasser", "sensor.wh_warmwasser_evoblock_warmwassertemperatur", 1),
+    ("aussen_fein", "sensor.hmip_temperatur_und_luftfeuchtigkeitssensor_aussen_temperature", 1),
+]
+# ab 0.4.1, hinten angehängt
+EXTRA_SENSORS_2: list[tuple[str, str, int]] = [
+    ("sonne_hoehe", "sensor.sun_solar_elevation", 1),
+    ("pv_prognose_stunde", "sensor.solcast_pv_forecast_prognose_nachste_stunde", 0),
+]
+# ab 0.6.4, für die späteren Raummodelle (Sonne/Wetter je Raum)
+EXTRA_SENSORS_3: list[tuple[str, str, int]] = [
+    ("sonne_azimut", "sensor.sun_solar_azimuth", 1),
+    ("pv_nordost", "sensor.pv_sudwall_nordost", 2),
+    ("pv_sudwest", "sensor.pv_sudwall_sudwest", 2),
+]
+
+EVENT_HEADER = ["zeit", "typ", "raum", "ventil", "text", "vorher", "nachher", "empfohlen"]
