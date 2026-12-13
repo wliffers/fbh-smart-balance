@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "fbh_smart_balance"
-VERSION = "0.6.6"
+VERSION = "0.6.7"
 
 CONF_VL = "vl_entity"
 CONF_OUTDOOR = "outdoor_entity"

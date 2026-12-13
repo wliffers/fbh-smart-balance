@@ -198,6 +198,15 @@ Ventile am Anschlag. Drei Dinge griffen ineinander, alle drei sind behoben.
 
 Grenze, die bleibt: Sind alle Ventile eines Raums offen und er ist trotzdem zu kalt, hilft nur die Heizkurve.
 
+## Öffnen auch während Warmwasser und Abtauen (ab 0.6.7)
+
+- **Zu kalt öffnet sofort:** Liegt ein Raum unter der Toleranz, öffnet die Automatik auch dann, wenn die Wärmepumpe
+  gerade Warmwasser macht oder abtaut. Die Wärme kommt an, sobald die Heizung wieder läuft. Vorher wartete jeder
+  Raum bis zu einer Stunde auf das Ende der Warmwasserladung.
+- **Schließen und Lernen warten weiter** auf Heizbetrieb: ein Raum, der in der Pause zu warm aussieht, kühlt von
+  allein ab, und aus Werten ohne Heizung wird nichts gelernt.
+- **Nach der Pause** werden alle Räume sofort geprüft, nicht erst bis zu 15 min später.
+
 ## Installation (HACS)
 
 1. HACS → ⋮ → **Benutzerdefinierte Repositories** → URL dieses Repos, Typ **Integration** → Hinzufügen.

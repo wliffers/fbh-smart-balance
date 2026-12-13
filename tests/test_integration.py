@@ -1781,12 +1781,38 @@ async def test_066_actuator_that_never_confirms_does_not_block(hass: HomeAssista
 
 
 async def test_066_no_heating_signal_for_hours_does_not_block(hass: HomeAssistant, cfgdir, hass_storage, freezer):
-    mgr, t = await elw_setup(hass, hass_storage, freezer)
+    """Zu warm und kein Heizbetrieb gemeldet: geschlossen wird erst nach 3 h, dann aber doch."""
+    mgr, t = await elw_setup(hass, hass_storage, freezer, pcts=(19.0, 17.0, 50.0), u=0.77, base=0.77, ist=23.0)
     hass.states.async_set(DEFAULT_HEATING, "unavailable")
     t = await run(mgr, hass, t, 150, freezer=freezer)
-    assert mgr.pct(4) == 29 and "Kein Heizbetrieb" in mgr.data["auto"][ELW]["why"]
+    assert mgr.pct(4) == 50 and "Kein Heizbetrieb" in mgr.data["auto"][ELW]["why"]
     t = await run(mgr, hass, t, 60, freezer=freezer)
-    assert mgr.pct(4) >= 32 and any("kein Heizbetrieb gemeldet" in e["text"] for e in logs(mgr, "Auffällig"))
+    assert mgr.pct(4) < 50 and any("kein Heizbetrieb gemeldet" in e["text"] for e in logs(mgr, "Auffällig"))
+
+
+async def test_067_cold_room_opens_during_hot_water(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    """13.12. 11:33: Warmwasser begann genau zur ersten Prüfung, der zu kalte Raum wartete fast eine Stunde."""
+    mgr, t = await elw_setup(hass, hass_storage, freezer, pcts=(17.0, 17.0, 35.0), u=0.4, base=0.57, ist=20.9)
+    st = mgr.data["auto"][ELW]
+    hass.states.async_set(DEFAULT_HEATING, "heatpump_operationmode_hotwater")
+    hass.states.async_set(DEFAULT_VL, "47.5")
+    acc = list(st["acc"])
+    t = await run(mgr, hass, t, 35, freezer=freezer)
+    assert mgr.pct(4) > 35                                               # öffnet, obwohl die Heizung Warmwasser macht
+    assert "öffnet schon" in logs(mgr, "Automatik")[-1]["text"] and logs(mgr, "Automatik")[-1]["raum"] == "Wohnzimmer ELW"
+    assert st["acc"][:2] == acc[:2] and "steady" not in st               # gelernt wird in der Pause nichts
+    # ein zu warmer Raum schließt in der Pause nicht
+    set_ist(hass, "kueche", 22.5)
+    before = mgr.pct(13)
+    t = await run(mgr, hass, t, 60, freezer=freezer)
+    assert mgr.pct(13) == before and "Kein Heizbetrieb" in mgr.data["auto"]["kueche"]["why"]
+    # Pause vorbei: sofort geprüft, nicht erst nach bis zu 15 min
+    for unit_st in mgr.data["auto"].values():
+        unit_st["chk"] = t.isoformat()
+    hass.states.async_set(DEFAULT_HEATING, HEAT)
+    hass.states.async_set(DEFAULT_VL, "35.0")
+    t = await run(mgr, hass, t, 5, freezer=freezer)
+    assert "Kein Heizbetrieb" not in mgr.data["auto"]["kueche"]["why"]
 
 
 async def test_066_watchdog_forces_a_step(hass: HomeAssistant, cfgdir, hass_storage, freezer):

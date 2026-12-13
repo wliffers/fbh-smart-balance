@@ -325,6 +325,9 @@ class Manager:
                                      "nicht, ein Wächter erzwingt notfalls einen Schritt). Nach einem Hoch durch Sonne "
                                      "geht es früh zurück, bevor der Raum unter Soll fällt. Lüften ohne offenen "
                                      "Fensterkontakt sperrt höchstens 45 min. Im Wohnzimmer führt der Fühler Wohnzimmer.")
+        if old_version in ("0.6.0", "0.6.1", "0.6.2", "0.6.3", "0.6.4", "0.6.5", "0.6.6") and data.get("preset_060"):
+            self.log("System", None, "Version 0.6.7: Ein zu kalter Raum öffnet auch während Warmwasser und Abtauen. "
+                                     "Danach werden alle Räume sofort geprüft.")
         data["target_init"] = True
         if updated:
             # Lernläufe aus 0.4.x: Vorschlag für die Kennlinie gleich aus den vorhandenen Stufen
@@ -2377,6 +2380,11 @@ class Manager:
         mode = self._heating()
         vl = self.vl()
         heating = mode and not self._defrost(vl, now)
+        if heating and self._last_heating is False:
+            # Warmwasser oder Abtauen ist vorbei: alle Räume gleich prüfen, nicht bis zu 15 min warten (0.6.7)
+            for st in self.data["auto"].values():
+                if st.get("on"):
+                    st["chk"] = None
         self._last_heating = heating
         for room in ROOMS:
             self._watch_air(room["slug"], now)
@@ -2917,11 +2925,15 @@ class Manager:
                              after=" ".join(f"{pcts[v]:.0f}" for v in valves))
                 st.update({"u": round(back, 3), "last": now.isoformat(), "last_dir": 1})
             return wait("Raum pausiert oder Lüften erkannt.", True)
+        # Pause der Heizung (Warmwasser, Abtauen): die Raumtemperatur gilt weiter. Ein zu kalter Raum darf schon
+        # öffnen, dann kommt die Wärme sofort an, wenn die Heizung wieder läuft. Alles andere wartet (0.6.7).
+        pause = False
         if not self._last_heating:
             if not self._stalled(st, "heat", now, NO_HEAT_HOURS * 60):
-                return wait("Kein Heizbetrieb (Abtauung, Warmwasser): keine Entscheidung.", True)
-            self._nag(unit, st, "heat", now, f"Seit über {NO_HEAT_HOURS} h kein Heizbetrieb gemeldet. Die Automatik "
-                                             f"stellt trotzdem weiter.")
+                pause = True
+            else:
+                self._nag(unit, st, "heat", now, f"Seit über {NO_HEAT_HOURS} h kein Heizbetrieb gemeldet. Die "
+                                                 f"Automatik stellt trotzdem weiter.")
         else:
             self._unstall(st, "heat")
         since = now - timedelta(minutes=30)
@@ -2936,6 +2948,8 @@ class Manager:
         soll = float(solls[lead_room])
         tol = float(self.settings["tolerance"])
         dev = ist - soll
+        if pause and dev >= -tol:
+            return wait("Kein Heizbetrieb (Abtauung, Warmwasser): keine Entscheidung.", True)
         outside = abs(dev) > tol
         force = bool(st.pop("force", False))
         if self.settings.get("leitraum") == unit:
@@ -2957,7 +2971,8 @@ class Manager:
             acc[1] += 1
             if lim["corr"] > 0 and abs(u_now - base) >= 0.95 * lim["corr"]:
                 acc[2] += 1             # Korrektur hängt am Anschlag: Grundstellung darf früher nachziehen
-        model = Model.from_dict(self.data["models"].get(unit))
+        # in der Pause kein Raummodell: der Vorlauf (Warmwasser 47 °C, Abtauen kalt) sagt nichts über die Heizung
+        model = None if pause else Model.from_dict(self.data["models"].get(unit))
         vl, out = self.vl(), self.outdoor()
         pv = (self._num(self.settings.get("pv_entity") or None) or 0.0) / 1000.0
         trend = self._room_trend(lead_room)
@@ -2968,7 +2983,7 @@ class Manager:
         # Stellung merken, mit der der Raum wirklich gehalten wurde: seit STEADY_HOLD_MIN nichts gestellt, am Soll,
         # ruhig. Nur dorthin springt die Automatik zurück. Ein Wert im Vorbeigehen zählt nicht (sonst pendelt es).
         if (abs(dev) <= tol and (trend is None or abs(trend) < STEADY_TREND_K) and st.get("ep") is None
-                and mins_since is not None and mins_since >= STEADY_HOLD_MIN):
+                and not pause and mins_since is not None and mins_since >= STEADY_HOLD_MIN):
             # nicht während eines Hochs: da halten Sonne oder Gäste den Raum, nicht die Ventile
             st["steady"] = [round(u_now, 3), now.isoformat()]
         steady = self._steady_u(st, now)
@@ -3066,6 +3081,10 @@ class Manager:
             return wait(f"{reason}. Bleibt bei {now_txt}.", not outside)
         direction = 1 if (new_u > u_now or (new_u == u_now and sum(pcts.values()) > sum(current.values()))) else -1
         cold_open = direction > 0 and dev < -tol
+        if pause and direction < 0:
+            return wait("Kein Heizbetrieb (Abtauung, Warmwasser): geschlossen wird erst wieder im Heizbetrieb.", True)
+        if pause:
+            reason = f"{reason}. Heizung macht gerade Warmwasser oder taut ab: der zu kalte Raum öffnet schon"
         if force:
             pass                        # Abfang oder Wächter: keine Wartezeit
         elif mode == "Modell":
