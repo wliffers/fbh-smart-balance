@@ -156,6 +156,19 @@ Alle 16 Kreise haben einen KNX-Stellantrieb. Es gibt nichts mehr einzustellen:
 - **Datengrundlage:** Sonnen-Azimut, PV NordOst und PV SüdWest werden zusätzlich mitgeschrieben (für die
   späteren Raummodelle mit Sonne und Wetter).
 
+## Pendeln raus (ab 0.6.5)
+
+- **Fertig gelernte Ventile werden nicht mehr angetastet:** Hat ein Ventil eine saubere Kennlinie aus dem
+  Betrieb (gut angepasst, genug Stützstellen), stößt die App es nicht mehr mit Tastschritten an. Das aktive
+  Tasten war die Hauptquelle vom Pendeln — die gut eingeregelten Räume stehen jetzt einfach.
+- **Weiter lernen ohne Wackeln:** Passive Messung (Rücklauf und Spreizung je Stellwert aus dem normalen
+  Betrieb) und das Raummodell laufen unverändert weiter. Wird eine Kennlinie wieder unsicher, taktet die App
+  gezielt nach — „fertig“ heißt nicht eingefroren.
+- **Echte Änderungen wirken sofort:** Änderst du den Wunschwert, oder endet ein Lüften, springt das Ventil
+  gleich auf die neue Stellung — ohne Wartezeit. Nur das ruhige Halten ist gebremst, nicht deine Eingriffe.
+- **Tasten nur nah am Soll:** Ein Tastschritt startet erst, wenn der Raum höchstens 0,3 K daneben liegt
+  (vorher 0,5 K), und bricht schon ab 0,5 K ab (vorher 0,7 K) — kein Lernen, das den Raum verzieht.
+
 ## Installation (HACS)
 
 1. HACS → ⋮ → **Benutzerdefinierte Repositories** → URL dieses Repos, Typ **Integration** → Hinzufügen.
