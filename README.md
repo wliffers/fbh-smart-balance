@@ -207,6 +207,29 @@ Grenze, die bleibt: Sind alle Ventile eines Raums offen und er ist trotzdem zu k
   allein ab, und aus Werten ohne Heizung wird nichts gelernt.
 - **Nach der Pause** werden alle Räume sofort geprüft, nicht erst bis zu 15 min später.
 
+## Korrekturen (0.6.8)
+
+- **Kein Schritt in die falsche Richtung:** Stand ein Raum über Soll am Mindest-Stellwert, konnte die Rechnung einen
+  Öffnungsschritt vorschlagen. Er wurde zwar abgefangen, im Protokoll stand aber ein irreführender Grund („Kein
+  Schritt gegen die Abweichung“ statt „Am Mindest-Stellwert“). Jetzt entsteht dieser Schritt gar nicht mehr.
+- **Kein falscher Fühler-Alarm nach einem Neustart:** Die Meldung „Seit über 60 min kein Wert vom Raumfühler“ kam
+  nach dem Update für fast alle Räume, obwohl die Fühler liefen. Die Zeitmarken gelten jetzt nur noch für einen Lauf.
+
+## Asymmetrisch regeln und vollständiges Protokoll (0.6.9)
+
+- **Über Soll wird später gedrosselt als unter Soll gegengesteuert.** Auskühlen ist schlimmer als Überwärmen,
+  weil der Estrich Stunden zum Nachladen braucht. Unter Soll regelt die App weiter eng (Toleranz), über Soll erst
+  ab Toleranz + 0,3 K. Leichtes Überschwingen durch Sonne bleibt also stehen, der Boden bleibt geladen.
+- **Kein Drosseln im warmen Halteband:** Ein Raum knapp über Soll wird nicht heruntergeregelt. Erst ein echtes Hoch
+  (Fremdwärme) oder ein absehbar zu warmer Raum löst Drosseln aus. Stark fremdbeheizte Räume (Schlafzimmer, Diele OG)
+  gehen weiterhin bis zum Mindest-Stellwert.
+- **Der Wächter greift nur noch auf der kalten Seite** — der gefährlichen. Die Fehlalarme bei leichtem Überschwingen
+  (Büro +0,2, Thea +0,3) entfallen.
+- **Vollständiges Protokoll:** Alle Werte der Wärmepumpe und des Systems werden jetzt in jedem Zyklus geschrieben,
+  darunter die **Weichentemperatur** (die echte Temperatur, die in den Boden geht), Arbeitszahl, Strom, Wärme und
+  Abtauen des Tages, Warmwasser-Soll, Akku-Stand und -Leistung sowie Störung und Heizstab. Grundlage dafür, je Raum
+  den perfekten Haltepunkt in Abhängigkeit vom Wetter zu lernen.
+
 ## Installation (HACS)
 
 1. HACS → ⋮ → **Benutzerdefinierte Repositories** → URL dieses Repos, Typ **Integration** → Hinzufügen.

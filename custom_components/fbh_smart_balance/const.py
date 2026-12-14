@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "fbh_smart_balance"
-VERSION = "0.6.7"
+VERSION = "0.6.9"
 
 CONF_VL = "vl_entity"
 CONF_OUTDOOR = "outdoor_entity"
@@ -72,6 +72,8 @@ FORECAST_HOURS = (3, 6, 12, 24)
 PV_FORECAST = [("pv_prognose_heute", "sensor.solcast_pv_forecast_prognose_heute"),
                ("pv_prognose_morgen", "sensor.solcast_pv_forecast_prognose_morgen")]
 ACT_BAND_K = 0.3            # messen/loggen ab 0,1 K, aber erst ab hier wirklich stellen (ruhigere Regelung)
+WARM_EXTRA_K = 0.2          # 0.6.9: über Soll erst ab Toleranz + diesem Wert drosseln (Boden nicht auskühlen);
+#                             unter Soll bleibt es bei der engen Toleranz. Auskühlen ist schlimmer als Überwärmen.
 MIN_STEP_PCT = 3.0         # kleiner als das wird ein Ventil nicht verfahren (schont die thermischen Antriebe)
 OVERSHOOT_LOOK_H = 3.0     # Trend so weit vorausgedacht, damit die Automatik vor dem Soll bremst
 BASE_INTERVAL_FAST_H = 6   # Grundstellung früher nachziehen, wenn die Korrektur dauerhaft am Anschlag hängt
@@ -267,6 +269,22 @@ EXTRA_SENSORS_3: list[tuple[str, str, int]] = [
     ("sonne_azimut", "sensor.sun_solar_azimuth", 1),
     ("pv_nordost", "sensor.pv_sudwall_nordost", 2),
     ("pv_sudwest", "sensor.pv_sudwall_sudwest", 2),
+]
+# ab 0.6.9: alle restlichen Werte der Weishaupt und des Systems, damit jede Auswertung vollständig ist
+EXTRA_SENSORS_4: list[tuple[str, str, int]] = [
+    ("weiche", "sensor.wh_warmepumpe_evoblock_weichentemperatur", 1),        # echte Temperatur, die in den Boden geht
+    ("ww_soll", "sensor.wh_warmwasser_evoblock_warmwassersolltemperatur", 1),
+    ("az_heute", "sensor.wh_statistik_evoblock_tagesarbeitszahl_heute", 2),
+    ("strom_heute", "sensor.wh_statistik_evoblock_elektr_energie_heute", 2),
+    ("waerme_heute", "sensor.wh_statistik_evoblock_gesamt_energie_heute", 2),
+    ("abtauen_heute", "sensor.wh_statistik_evoblock_abtauen_energie_heute", 2),
+    ("akku_prozent", "sensor.battery_level_nominal", 0),
+    ("akku_leistung", "sensor.battery_power_2", 0),
+]
+# Zustände (Text/an-aus), die sich nicht als Zahl loggen lassen
+EXTRA_STATES: list[tuple[str, str]] = [
+    ("stoerung", "sensor.wh_system_evoblock_fehlerfrei"),
+    ("heizstab", "sensor.wh_2_warmeerzeuger_evoblock_status_2_wez"),
 ]
 
 EVENT_HEADER = ["zeit", "typ", "raum", "ventil", "text", "vorher", "nachher", "empfohlen"]

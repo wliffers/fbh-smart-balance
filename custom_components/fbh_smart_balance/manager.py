@@ -26,6 +26,7 @@ from .const import (
     AIR_WINDOW_MIN,
     AMB_DEFAULT,
     AUTO_CHECK_MIN,
+    WARM_EXTRA_K,
     BASE_SKIP_HOT_H,
     CATCH_PEAK_K,
     COLD_STEP_MIN,
@@ -67,6 +68,8 @@ from .const import (
     EXTRA_SENSORS,
     EXTRA_SENSORS_2,
     EXTRA_SENSORS_3,
+    EXTRA_SENSORS_4,
+    EXTRA_STATES,
     FILE_DIR,
     FILE_LOG,
     FINE_DEG,
@@ -328,6 +331,17 @@ class Manager:
         if old_version in ("0.6.0", "0.6.1", "0.6.2", "0.6.3", "0.6.4", "0.6.5", "0.6.6") and data.get("preset_060"):
             self.log("System", None, "Version 0.6.7: Ein zu kalter Raum öffnet auch während Warmwasser und Abtauen. "
                                      "Danach werden alle Räume sofort geprüft.")
+        for st in data.get("auto", {}).values():
+            # Zeitmarken von Hindernissen gelten nur für einen Lauf: nach einem Neustart fehlen kurz Messwerte,
+            # das ist kein Fühler, der seit einer Stunde schweigt
+            st.pop("stall", None)
+            st.pop("stuck", None)
+        if (old_version in ("0.6.0", "0.6.1", "0.6.2", "0.6.3", "0.6.4", "0.6.5", "0.6.6", "0.6.7", "0.6.8")
+                and data.get("preset_060")):
+            self.log("System", None, "Version 0.6.9: Über Soll wird erst ab +0,3 K gedrosselt (leichtes Überschwingen "
+                                     "durch Sonne bleibt, der Boden kühlt nicht aus), unter Soll bleibt die Regelung "
+                                     "eng. Das Protokoll enthält jetzt alle Werte der Wärmepumpe, auch die "
+                                     "Weichentemperatur.")
         data["target_init"] = True
         if updated:
             # Lernläufe aus 0.4.x: Vorschlag für die Kennlinie gleich aus den vorhandenen Stufen
@@ -463,6 +477,19 @@ class Manager:
         except ValueError:
             return None
         return value if math.isfinite(value) else None
+
+    def _state(self, entity_id: str | None) -> str:
+        """Raw state as text (for status sensors like Störung or Heizstab)."""
+        if not entity_id:
+            return ""
+        st = self.hass.states.get(entity_id)
+        if st is None or st.state in ("unknown", "unavailable", ""):
+            return ""
+        return str(st.state).replace(";", ",")[:40]
+
+    def weiche(self) -> float | None:
+        """Temperature at the hydraulic separator: what actually flows into the floor loops."""
+        return self._num("sensor.wh_warmepumpe_evoblock_weichentemperatur")
 
     def _text(self, entity_id: str | None) -> str:
         state = self.hass.states.get(entity_id) if entity_id else None
@@ -754,6 +781,8 @@ class Manager:
         head += [name for name, _, _ in EXTRA_SENSORS_3]
         # ab 0.6.6: warum die Automatik stellt oder wartet
         head += [f"{r['slug']}_grund" for r in ROOMS]
+        head += [name for name, _, _ in EXTRA_SENSORS_4]
+        head += [name for name, _ in EXTRA_STATES]
         return head
 
     def _snapshot_cols(self) -> list[str]:
@@ -832,6 +861,8 @@ class Manager:
         for r in ROOMS:
             why = str((self.data["auto"].get(self.unit_of(r["slug"])) or {}).get("why") or "")
             row += [why.replace(";", ",").replace("\n", " ")[:240]]
+        row += [_de(self._num(entity), digits) for _, entity, digits in EXTRA_SENSORS_4]
+        row += [self._state(entity) for _, entity in EXTRA_STATES]
         return row
 
     def log(self, typ: str, slug: str | None, text: str, valve: int | None = None,
@@ -2821,11 +2852,12 @@ class Manager:
         valves = self.unit_valves(unit)
         rooms = self.unit_rooms(unit)
         outside = False
+        cold_danger = False             # nur die kalte Seite ist gefährlich (Estrich kühlt aus) → nur sie weckt den Wächter
 
         def wait(why: str, legit: bool = False) -> None:
             """Nothing is sent. legit: nothing to do or nothing possible; otherwise the watchdog counts the time."""
             st["why"] = why
-            if legit or not outside:
+            if legit or not cold_danger:
                 st.pop("stuck", None)
                 return
             first = dt_util.parse_datetime(st.get("stuck") or "")
@@ -2924,6 +2956,7 @@ class Manager:
                              before=" ".join(f"{current[v]:.0f}" for v in valves),
                              after=" ".join(f"{pcts[v]:.0f}" for v in valves))
                 st.update({"u": round(back, 3), "last": now.isoformat(), "last_dir": 1})
+            self._unstall(st, "ist")
             return wait("Raum pausiert oder Lüften erkannt.", True)
         # Pause der Heizung (Warmwasser, Abtauen): die Raumtemperatur gilt weiter. Ein zu kalter Raum darf schon
         # öffnen, dann kommt die Wärme sofort an, wenn die Heizung wieder läuft. Alles andere wartet (0.6.7).
@@ -2950,7 +2983,11 @@ class Manager:
         dev = ist - soll
         if pause and dev >= -tol:
             return wait("Kein Heizbetrieb (Abtauung, Warmwasser): keine Entscheidung.", True)
-        outside = abs(dev) > tol
+        # asymmetrisch: unter Soll eng (früh gegensteuern, bevor der Boden auskühlt), über Soll weit (Überschwingen
+        # durch Sonne hinnehmen, Boden geladen lassen). Auskühlen ist schlimmer als Überwärmen.
+        warm = tol + WARM_EXTRA_K
+        outside = dev > warm or dev < -tol
+        cold_danger = dev < -tol
         force = bool(st.pop("force", False))
         if self.settings.get("leitraum") == unit:
             st["base"] = 1.0
@@ -3039,8 +3076,11 @@ class Manager:
         if force and not catch and abs(new_u - u_now) < 1e-9 and abs(dev) > tol:
             # Wächter: der Regler will nichts ändern, der Raum liegt aber seit Stunden daneben
             new_u = min(1.0, max(0.0, u_now + (lim["max_du"] if dev < 0 else -lim["max_du"])))
-        new_u = max(new_u, u_floor)     # nicht unter den Anschlag rechnen: der Rückweg würde nur länger
-        outside = outside or abs(keep - soll) > tol
+        if new_u < u_now:
+            # nicht unter den Anschlag rechnen (der Rückweg würde nur länger), aber dadurch nie nach oben stellen
+            new_u = max(new_u, min(u_floor, u_now))
+        outside = outside or keep < soll - tol or keep > soll + warm
+        cold_danger = cold_danger or keep < soll - tol
         st.update({"mode": mode, "ist": round(ist, 2), "pred": round(pred, 2), "keep": round(keep, 2),
                    "pct": round(mean(current.values()), 1)})
         pcts = plan(new_u)
@@ -3054,9 +3094,11 @@ class Manager:
             # außerhalb der Toleranz darf ein zu kleiner Schritt nicht verfallen: bis zum kleinsten Schritt weitergehen,
             # den ein Antrieb wirklich fährt. Sonst rechnet die Automatik jedes Mal dasselbe und bleibt stehen.
             need_dir = 1 if new_u > u_now else -1
+            if (soll - ist) * need_dir < 0 and (soll - keep) * need_dir < 0:
+                need_dir = 0            # nie vom Soll weg: weder der Raum noch die Prognose verlangen diese Richtung
             end = 1.0 if need_dir > 0 else u_floor
             u_try = new_u
-            while (end - u_try) * need_dir > 1e-6:
+            while need_dir and (end - u_try) * need_dir > 1e-6:
                 u_try = round(min(1.0, max(u_floor, u_try + 0.02 * need_dir)), 3)
                 trial = plan(u_try)
                 if any(abs(trial[v] - current[v]) >= MIN_STEP_PCT for v in valves):
@@ -3064,7 +3106,7 @@ class Manager:
                     break
             else:
                 trial = plan(end)       # bis zum Ende nichts Größeres: dann eben den kleinen Rest fahren
-                if any(abs(trial[v] - current[v]) >= 0.5 for v in valves):
+                if need_dir and any(abs(trial[v] - current[v]) >= 0.5 for v in valves):
                     new_u, pcts = end, trial
         if all(abs(pcts[v] - current[v]) < 0.5 for v in valves):
             if catch:
@@ -3081,6 +3123,11 @@ class Manager:
             return wait(f"{reason}. Bleibt bei {now_txt}.", not outside)
         direction = 1 if (new_u > u_now or (new_u == u_now and sum(pcts.values()) > sum(current.values()))) else -1
         cold_open = direction > 0 and dev < -tol
+        if direction < 0 and not force and dev <= warm and keep <= soll + warm:
+            # leichtes Überschwingen (bis +{warm} K) nicht wegdrosseln: der Boden soll geladen bleiben.
+            # Erst ab echtem Hoch (Fremdwärme) oder absehbar zu warm wird gedrosselt.
+            return wait(f"{reason}. Im warmen Halteband bis +{_de(warm)} K: nicht drosseln, der Boden bleibt geladen.",
+                        True)
         if pause and direction < 0:
             return wait("Kein Heizbetrieb (Abtauung, Warmwasser): geschlossen wird erst wieder im Heizbetrieb.", True)
         if pause:
