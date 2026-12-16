@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "fbh_smart_balance"
-VERSION = "0.6.9"
+VERSION = "0.6.10"
 
 CONF_VL = "vl_entity"
 CONF_OUTDOOR = "outdoor_entity"
@@ -74,6 +74,11 @@ PV_FORECAST = [("pv_prognose_heute", "sensor.solcast_pv_forecast_prognose_heute"
 ACT_BAND_K = 0.3            # messen/loggen ab 0,1 K, aber erst ab hier wirklich stellen (ruhigere Regelung)
 WARM_EXTRA_K = 0.2          # 0.6.9: über Soll erst ab Toleranz + diesem Wert drosseln (Boden nicht auskühlen);
 #                             unter Soll bleibt es bei der engen Toleranz. Auskühlen ist schlimmer als Überwärmen.
+# 0.6.10: nicht wegen eines winzigen hochgerechneten Trends drosseln, und mildes Überschwingen flach lassen
+CATCH_TREND_K = 0.15        # erst ab diesem echten Anstieg (K/h) darf eine Vorhersage ein Drosseln auslösen
+SHALLOW_THROTTLE_K = 0.25   # mildes Überschwingen: höchstens so weit unter die Grundstellung drosseln (Boden geladen)
+SHALLOW_DEV_K = 0.7         # mild = bis Toleranz + Warmband + so viel über Soll; darüber (Fremdwärme) voll drosseln
+SHALLOW_MAX_H = 4           # flach drosseln nur so lange nach Beginn eines Sonnen-/Fremdwärme-Hochs; danach voll (Grundstellung zu hoch)
 MIN_STEP_PCT = 3.0         # kleiner als das wird ein Ventil nicht verfahren (schont die thermischen Antriebe)
 OVERSHOOT_LOOK_H = 3.0     # Trend so weit vorausgedacht, damit die Automatik vor dem Soll bremst
 BASE_INTERVAL_FAST_H = 6   # Grundstellung früher nachziehen, wenn die Korrektur dauerhaft am Anschlag hängt

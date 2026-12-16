@@ -27,6 +27,10 @@ from .const import (
     AMB_DEFAULT,
     AUTO_CHECK_MIN,
     WARM_EXTRA_K,
+    CATCH_TREND_K,
+    SHALLOW_THROTTLE_K,
+    SHALLOW_DEV_K,
+    SHALLOW_MAX_H,
     BASE_SKIP_HOT_H,
     CATCH_PEAK_K,
     COLD_STEP_MIN,
@@ -342,6 +346,12 @@ class Manager:
                                      "durch Sonne bleibt, der Boden kühlt nicht aus), unter Soll bleibt die Regelung "
                                      "eng. Das Protokoll enthält jetzt alle Werte der Wärmepumpe, auch die "
                                      "Weichentemperatur.")
+        if (old_version and old_version.startswith("0.6.") and old_version not in ("0.6.9", "0.6.10")
+                and data.get("preset_060")):
+            self.log("System", None, "Version 0.6.10: Ein winziger Trend löst kein Drosseln mehr aus, und leichtes "
+                                     "Überschwingen wird nur flach gedrosselt (der Boden bleibt geladen, der Raum "
+                                     "sackt abends nicht ab). Die App sammelt ab jetzt je Raum Haltepunkte "
+                                     "(Außentemperatur und Weiche → Ventilstellung) für die spätere Heizkurve je Raum.")
         data["target_init"] = True
         if updated:
             # Lernläufe aus 0.4.x: Vorschlag für die Kennlinie gleich aus den vorhandenen Stufen
@@ -2833,6 +2843,33 @@ class Manager:
                 return r, mean(recent)
         return None
 
+    def _record_hold(self, unit: str, st: dict[str, Any], out: float | None, u_now: float,
+                     now_txt: str, now: datetime) -> None:
+        """Remember, per 1 °C outside bucket, the effect that holds the room at Soll — with the weiche temp.
+
+        This is the raw material for a per-room heating curve (holding valve position as a function of weather).
+        We only collect it here; jumping straight to the point comes once there are points across temperatures.
+        """
+        if out is None:
+            return
+        holds = st.setdefault("holds", {})
+        key = str(int(round(out)))
+        w = self.weiche()
+        h = holds.get(key)
+        if h is None:
+            holds[key] = {"out": round(out, 1), "weiche": round(w, 1) if w is not None else None,
+                          "u": round(u_now, 3), "n": 1, "t": now.isoformat()}
+            self.log("Haltepunkt", unit, f"Haltepunkt gelernt: außen {_de(out)} °C, Weiche "
+                                         f"{_de(w) if w is not None else '–'} °C → Wirkung {u_now * 100:.0f} % "
+                                         f"({now_txt}).")
+        else:
+            n = int(h["n"]) + 1
+            h["u"] = round((float(h["u"]) * h["n"] + u_now) / n, 3)
+            if w is not None:
+                base_w = h["weiche"] if h.get("weiche") is not None else w
+                h["weiche"] = round((float(base_w) * h["n"] + w) / n, 1)
+            h["n"], h["t"] = n, now.isoformat()
+
     @staticmethod
     def _steady_u(st: dict[str, Any], now: datetime) -> float | None:
         """Effect that last held the room at Soll for a while (None: not known or too old)."""
@@ -3023,6 +3060,7 @@ class Manager:
                 and not pause and mins_since is not None and mins_since >= STEADY_HOLD_MIN):
             # nicht während eines Hochs: da halten Sonne oder Gäste den Raum, nicht die Ventile
             st["steady"] = [round(u_now, 3), now.isoformat()]
+            self._record_hold(unit, st, out, u_now, now_txt, now)
         steady = self._steady_u(st, now)
         ep = st.get("ep")
         if dev > tol:
@@ -3076,6 +3114,14 @@ class Manager:
         if force and not catch and abs(new_u - u_now) < 1e-9 and abs(dev) > tol:
             # Wächter: der Regler will nichts ändern, der Raum liegt aber seit Stunden daneben
             new_u = min(1.0, max(0.0, u_now + (lim["max_du"] if dev < 0 else -lim["max_du"])))
+        ep_now = st.get("ep")
+        ep_age = dt_util.parse_datetime((ep_now or {}).get("t") or "")
+        transient_high = (ep_now is not None and ep_now.get("ext") and ep_age is not None
+                          and now - ep_age < timedelta(hours=SHALLOW_MAX_H))
+        if new_u < base and not catch and transient_high and dev <= warm + SHALLOW_DEV_K:
+            # frisches Sonnen-/Fremdwärme-Hoch: flach drosseln, Boden geladen lassen (sonst sackt der Raum abends ab).
+            # Dauerwärme (Hoch älter als SHALLOW_MAX_H) oder stark fremdbeheizt: voll drosseln bis zum Minimum.
+            new_u = max(new_u, base - SHALLOW_THROTTLE_K)
         if new_u < u_now:
             # nicht unter den Anschlag rechnen (der Rückweg würde nur länger), aber dadurch nie nach oben stellen
             new_u = max(new_u, min(u_floor, u_now))
@@ -3123,9 +3169,11 @@ class Manager:
             return wait(f"{reason}. Bleibt bei {now_txt}.", not outside)
         direction = 1 if (new_u > u_now or (new_u == u_now and sum(pcts.values()) > sum(current.values()))) else -1
         cold_open = direction > 0 and dev < -tol
-        if direction < 0 and not force and dev <= warm and keep <= soll + warm:
-            # leichtes Überschwingen (bis +{warm} K) nicht wegdrosseln: der Boden soll geladen bleiben.
-            # Erst ab echtem Hoch (Fremdwärme) oder absehbar zu warm wird gedrosselt.
+        # leichtes Überschwingen (bis +warm) nicht wegdrosseln: der Boden soll geladen bleiben. Eine Vorhersage
+        # darf nur drosseln, wenn der Raum wirklich steigt (CATCH_TREND_K) — ein Mini-Trend ist Rauschen.
+        rising = trend is not None and trend >= CATCH_TREND_K
+        if direction < 0 and not force and dev <= warm and not (keep > soll + warm and rising):
+            # Erst ab echtem Hoch (Fremdwärme) oder absehbar und wirklich steigend wird gedrosselt.
             return wait(f"{reason}. Im warmen Halteband bis +{_de(warm)} K: nicht drosseln, der Boden bleibt geladen.",
                         True)
         if pause and direction < 0:

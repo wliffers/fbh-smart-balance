@@ -1238,7 +1238,7 @@ async def test_update_from_041_keeps_the_automatic(hass: HomeAssistant, cfgdir, 
 
 # ----------------------------------------------------------------------------- 0.6.0: alles mit Stellantrieb
 
-from custom_components.fbh_smart_balance.const import KNX_DEFAULT, WINDOWS  # noqa: E402
+from custom_components.fbh_smart_balance.const import KNX_DEFAULT, SHALLOW_MAX_H, WINDOWS  # noqa: E402
 
 
 def storage_050(hass_storage, soll=22.0):
@@ -2040,3 +2040,66 @@ async def test_069_logs_all_weishaupt_values(hass: HomeAssistant, cfgdir, hass_s
     assert row["akku_prozent"] == "54" and row["akku_leistung"] == "-1200" and row["ww_soll"] == "50,0"
     assert row["stoerung"] == "on" and row["heizstab"] == "aus"
     assert mgr.weiche() == 34.2
+
+
+# ---------------------------------------------------------------- 0.6.10: kein Überdrosseln, Haltepunkte sammeln
+
+async def test_0610_tiny_trend_does_not_throttle(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    """14.12.: Raum +0,1 K, Trend +0,07 K/h. Über 3 h hochgerechnet knapp über +0,3 — das darf nicht drosseln."""
+    mgr, t = await elw_setup(hass, hass_storage, freezer, pcts=(19.0, 17.0, 50.0), u=0.77, base=0.77, ist=22.0)
+    mgr.set_soll("thea", 20.0)
+    st = mgr.data["auto"]["thea"]
+    st.update({"u": 0.6, "base": 0.5, "last": (t - timedelta(hours=10)).isoformat(), "last_dir": -1})
+    mgr._room_trend = lambda slug, minutes=120: 0.07 if slug == "thea" else 0.0
+    before = mgr.pct(7)
+    for _ in range(6):
+        set_ist(hass, "thea", 20.1)
+        t = await run(mgr, hass, t, 45, freezer=freezer)
+    assert mgr.pct(7) == before and "warmen Halteband" in st["why"]     # nicht gedrosselt
+
+    # echter Anstieg: +0,2 K und Trend +0,25 K/h → jetzt darf gedrosselt werden
+    mgr._room_trend = lambda slug, minutes=120: 0.25 if slug == "thea" else 0.0
+    for _ in range(4):
+        set_ist(hass, "thea", 20.2)
+        t = await run(mgr, hass, t, 45, freezer=freezer)
+    assert mgr.pct(7) < before
+
+
+async def test_0610_fresh_solar_high_throttles_only_shallow(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    """Ein frisches Sonnen-Hoch drosselt nur flach (Boden geladen); Dauerwärme später voll bis zum Minimum."""
+    mgr, t = await elw_setup(hass, hass_storage, freezer, pcts=(19.0, 17.0, 50.0), u=0.77, base=0.77, ist=22.0)
+    mgr.set_soll("kueche", 20.0)
+    mgr.settings["tolerance"] = 0.1                                     # warmes Band = 0,3 K
+    st = mgr.data["auto"]["kueche"]
+    st.update({"u": 0.8, "base": 0.8, "last": (t - timedelta(hours=10)).isoformat(), "last_dir": -1})
+    mgr._room_trend = lambda slug, minutes=120: 0.0
+    for _ in range(3):                                                   # +0,5 K, von außen (kein eigener Schritt davor)
+        set_ist(hass, "kueche", 20.5)
+        t = await run(mgr, hass, t, 45, freezer=freezer)
+    assert st.get("ep") and st["ep"]["ext"]
+    shallow = mgr.pct(13)
+    assert shallow < 50 and mgr.vcurve(13).u(shallow) > mgr.vcurve(13).u(mgr.min_pct(13)) + 0.05   # nicht bis zum Minimum
+    # Hoch hält über SHALLOW_MAX_H an → jetzt voll bis zum Minimum
+    t = await run(mgr, hass, t, SHALLOW_MAX_H * 60 + 30, freezer=freezer)
+    for _ in range(8):
+        set_ist(hass, "kueche", 20.5)
+        t = await run(mgr, hass, t, 45, freezer=freezer)
+    assert mgr.pct(13) < shallow - 1                                     # Dauerwärme: tiefer als der flache Deckel
+
+
+async def test_0610_records_holding_points(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    """Steht ein Raum ruhig am Soll, merkt sich die App Außentemperatur + Weiche → Ventilstellung."""
+    mgr, t = await elw_setup(hass, hass_storage, freezer, pcts=(19.0, 17.0, 50.0), u=0.5, base=0.5, ist=22.0)
+    mgr.set_soll("thea", 20.0)
+    hass.states.async_set(DEFAULT_OUTDOOR, "3.0")
+    hass.states.async_set("sensor.wh_warmepumpe_evoblock_weichentemperatur", "34.5")
+    st = mgr.data["auto"]["thea"]
+    st.update({"u": 0.5, "base": 0.5, "last": (t - timedelta(hours=10)).isoformat(), "last_dir": -1})
+    mgr._room_trend = lambda slug, minutes=120: 0.0
+    for _ in range(40):                                                  # länger als STEADY_HOLD_MIN exakt am Soll
+        set_ist(hass, "thea", 20.0)
+        t = await run(mgr, hass, t, 10, freezer=freezer)
+    holds = mgr.data["auto"]["thea"].get("holds") or {}
+    assert "3" in holds                                                 # Bucket für 3 °C außen
+    assert holds["3"]["weiche"] == 34.5 and 0.0 < holds["3"]["u"] <= 1.0 and holds["3"]["n"] >= 1
+    assert any(e["raum"] == "Thea" and "Haltepunkt gelernt" in e["text"] for e in logs(mgr, "Haltepunkt"))
