@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "fbh_smart_balance"
-VERSION = "0.6.5"
+VERSION = "0.6.10"
 
 CONF_VL = "vl_entity"
 CONF_OUTDOOR = "outdoor_entity"
@@ -33,7 +33,7 @@ AMB_DEFAULT = 20.0          # Rücklauf eines geschlossenen Kreises (Temperatur 
 AIR_DROP_K = 0.5            # so schnell fällt ein Raum nur beim Lüften ...
 AIR_WINDOW_MIN = 20         # ... innerhalb dieser Zeit
 AIR_RECOVER_K = 0.2         # bis auf diesen Abstand zum Wert vor dem Lüften zurück = vorbei
-AIR_MAX_HOURS = 6.0         # spätestens dann wird wieder gemessen (ab 0.6.0: 6 h statt 2 h)
+AIR_MAX_HOURS = 6.0         # bis 0.6.5: so lange galt Lüften höchstens (ab 0.6.6: AIR_MAX_MIN)
 WINDOW_DEBOUNCE_MIN = 2      # Fensterkontakt: so lange offen = Lüften
 PROBE_IDLE_H = 3            # Tastschritt: so lange muss ein Raum unverändert stehen
 PROBE_STEP_MIN = 90         # ... so lange bleibt jede der zwei Stufen
@@ -47,6 +47,20 @@ FAST_DEV_K = 0.5            # so weit daneben und nicht auf dem Weg zum Soll: sc
 FAST_STEP_MIN = 60          # ... nächster Schritt in dieselbe Richtung schon nach so vielen Minuten
 FAST_STEP_FACTOR = 1.5      # ... Schrittweite mal so viel
 AIR_SHORT_K = 0.3           # Stoßlüften: so wenig gefallen = nach dem Schließen gleich wieder regeln
+# ab 0.6.6: nichts darf hängen bleiben, Unterschwingen vermeiden
+AIR_MAX_MIN = 45            # Lüften ohne offenen Fensterkontakt: spätestens dann regelt die Automatik wieder
+CATCH_PEAK_K = 0.5          # Abfang: so weit muss der Raum über Soll gewesen sein (echtes Hoch, kein Pendeln)
+COLD_STEP_MIN = 45          # zu kalt: nächster Öffnungsschritt schon nach so vielen Minuten
+STEADY_MAX_AGE_H = 48       # so lange gilt die Stellung, mit der der Raum zuletzt ruhig am Soll stand
+STEADY_TREND_K = 0.1        # ... ruhig heißt: Trend kleiner als das (K/h)
+STEADY_HOLD_MIN = 120       # ... und seit so vielen Minuten kein Schritt (ein Wert im Vorbeigehen zählt nicht)
+CATCH_OWN_MIN = 360         # Hoch so kurz nach einem Öffnungsschritt = von der Heizung selbst, kein Abfang
+BASE_SKIP_HOT_H = 18        # Grundstellung lernt nicht aus einem Hoch über Soll (Sonne, Gäste), solange es kürzer ist als das
+STUCK_HOURS = 4             # Wächter: so lange außerhalb der Toleranz ohne Schritt = nächster Schritt wird erzwungen
+MISMATCH_MIN = 30           # Aktor meldet so lange etwas anderes als gesendet: gemeldeten Wert übernehmen
+NO_HEAT_HOURS = 3           # so lange kein Heizbetrieb gemeldet: Automatik stellt trotzdem (Fühler der Wärmepumpe weg?)
+NAG_HOURS = 6               # derselbe Hinweis höchstens so oft
+PROBE_MAX_H = 6             # ein Tastschritt, der länger läuft, wird beendet
 ZONE_TRIM_PER_K = 0.4       # Zone: je Kelvin wärmer als der Zonenschnitt bekommt ein Raum so viel weniger Anteil
 ZONE_TRIM_MIN = 0.6
 ZONE_TRIM_MAX = 1.4
@@ -58,6 +72,13 @@ FORECAST_HOURS = (3, 6, 12, 24)
 PV_FORECAST = [("pv_prognose_heute", "sensor.solcast_pv_forecast_prognose_heute"),
                ("pv_prognose_morgen", "sensor.solcast_pv_forecast_prognose_morgen")]
 ACT_BAND_K = 0.3            # messen/loggen ab 0,1 K, aber erst ab hier wirklich stellen (ruhigere Regelung)
+WARM_EXTRA_K = 0.2          # 0.6.9: über Soll erst ab Toleranz + diesem Wert drosseln (Boden nicht auskühlen);
+#                             unter Soll bleibt es bei der engen Toleranz. Auskühlen ist schlimmer als Überwärmen.
+# 0.6.10: nicht wegen eines winzigen hochgerechneten Trends drosseln, und mildes Überschwingen flach lassen
+CATCH_TREND_K = 0.15        # erst ab diesem echten Anstieg (K/h) darf eine Vorhersage ein Drosseln auslösen
+SHALLOW_THROTTLE_K = 0.25   # mildes Überschwingen: höchstens so weit unter die Grundstellung drosseln (Boden geladen)
+SHALLOW_DEV_K = 0.7         # mild = bis Toleranz + Warmband + so viel über Soll; darüber (Fremdwärme) voll drosseln
+SHALLOW_MAX_H = 4           # flach drosseln nur so lange nach Beginn eines Sonnen-/Fremdwärme-Hochs; danach voll (Grundstellung zu hoch)
 MIN_STEP_PCT = 3.0         # kleiner als das wird ein Ventil nicht verfahren (schont die thermischen Antriebe)
 OVERSHOOT_LOOK_H = 3.0     # Trend so weit vorausgedacht, damit die Automatik vor dem Soll bremst
 BASE_INTERVAL_FAST_H = 6   # Grundstellung früher nachziehen, wenn die Korrektur dauerhaft am Anschlag hängt
@@ -253,6 +274,22 @@ EXTRA_SENSORS_3: list[tuple[str, str, int]] = [
     ("sonne_azimut", "sensor.sun_solar_azimuth", 1),
     ("pv_nordost", "sensor.pv_sudwall_nordost", 2),
     ("pv_sudwest", "sensor.pv_sudwall_sudwest", 2),
+]
+# ab 0.6.9: alle restlichen Werte der Weishaupt und des Systems, damit jede Auswertung vollständig ist
+EXTRA_SENSORS_4: list[tuple[str, str, int]] = [
+    ("weiche", "sensor.wh_warmepumpe_evoblock_weichentemperatur", 1),        # echte Temperatur, die in den Boden geht
+    ("ww_soll", "sensor.wh_warmwasser_evoblock_warmwassersolltemperatur", 1),
+    ("az_heute", "sensor.wh_statistik_evoblock_tagesarbeitszahl_heute", 2),
+    ("strom_heute", "sensor.wh_statistik_evoblock_elektr_energie_heute", 2),
+    ("waerme_heute", "sensor.wh_statistik_evoblock_gesamt_energie_heute", 2),
+    ("abtauen_heute", "sensor.wh_statistik_evoblock_abtauen_energie_heute", 2),
+    ("akku_prozent", "sensor.battery_level_nominal", 0),
+    ("akku_leistung", "sensor.battery_power_2", 0),
+]
+# Zustände (Text/an-aus), die sich nicht als Zahl loggen lassen
+EXTRA_STATES: list[tuple[str, str]] = [
+    ("stoerung", "sensor.wh_system_evoblock_fehlerfrei"),
+    ("heizstab", "sensor.wh_2_warmeerzeuger_evoblock_status_2_wez"),
 ]
 
 EVENT_HEADER = ["zeit", "typ", "raum", "ventil", "text", "vorher", "nachher", "empfohlen"]

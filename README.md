@@ -230,6 +230,26 @@ Grenze, die bleibt: Sind alle Ventile eines Raums offen und er ist trotzdem zu k
   Abtauen des Tages, Warmwasser-Soll, Akku-Stand und -Leistung sowie Störung und Heizstab. Grundlage dafür, je Raum
   den perfekten Haltepunkt in Abhängigkeit vom Wetter zu lernen.
 
+## Kein Überdrosseln, Haltepunkte sammeln (0.6.10)
+
+Anlass war der abendliche Abfall im Wohnzimmer. Zwei Ursachen, beide behoben.
+
+- **Ein winziger Trend löst kein Drosseln mehr aus.** Am späten Nachmittag stand das Wohnzimmer bei +0,1 K mit
+  einem Rest-Anstieg von +0,07 K/h. Über drei Stunden hochgerechnet reichte das knapp über das warme Band und löste
+  ein tiefes Drosseln aus, obwohl der Raum real kaum über Soll lag. Jetzt darf eine Vorhersage nur drosseln, wenn der
+  Raum wirklich steigt (ab 0,15 K/h) — ein Mini-Trend ist Rauschen.
+- **Mildes Überschwingen wird nur flach gedrosselt.** Ein frisches Sonnen- oder Gäste-Hoch zieht die Ventile
+  höchstens 25 % unter die Grundstellung, nicht bis zum Anschlag. So bleibt der Boden geladen und der Raum sackt
+  abends nicht ab. Hält die Wärme länger als vier Stunden an, ist es kein Hoch mehr, sondern eine zu hohe
+  Grundstellung — dann wird wieder voll gedrosselt. Stark fremdbeheizte Räume (Schlafzimmer, Diele OG) gehen
+  weiterhin bis zum Mindest-Stellwert.
+
+**Haltepunkte je Raum (Grundlage für die Heizkurve je Raum):** Steht ein Raum ruhig am Soll, merkt sich die App das
+Tripel aus Außentemperatur, Weichentemperatur und haltender Ventilstellung, nach 1-°C-Stufen der Außentemperatur. Aus
+diesen Punkten entsteht über die nächsten Tage die perfekte Ventilstellung je Raum als Funktion des Wetters. Ein neuer
+Haltepunkt erscheint im Protokoll als eigener Eintrag. Das Anspringen dieses Punktes kommt, sobald genug Punkte über
+verschiedene Außentemperaturen vorliegen.
+
 ## Installation (HACS)
 
 1. HACS → ⋮ → **Benutzerdefinierte Repositories** → URL dieses Repos, Typ **Integration** → Hinzufügen.
