@@ -250,6 +250,22 @@ diesen Punkten entsteht über die nächsten Tage die perfekte Ventilstellung je 
 Haltepunkt erscheint im Protokoll als eigener Eintrag. Das Anspringen dieses Punktes kommt, sobald genug Punkte über
 verschiedene Außentemperaturen vorliegen.
 
+## Sanfter drosseln, Heizkurve richtig bewerten (0.6.11)
+
+Anlass waren der 18. und 19.12.: Das Wohnzimmer stand bei +0,1 K mit +0,15 K/h Anstieg, die Automatik fuhr drei
+Ventile der Zone von 50–60 % auf 15–17 %. Die Wärmepumpe regelte darauf für Stunden auf rund 14 % Leistung herunter,
+und der Raum lag abends bei 21,6–21,7 °C.
+
+- **Im warmen Band wird nie auf Vorhersage gedrosselt.** Bis Toleranz + 0,2 K über Soll bleibt alles stehen, auch
+  wenn der Trend steigt. Gedrosselt wird erst, wenn der Raum wirklich darüber liegt.
+- **Höchstens 10 %-Punkte je Schritt zu.** Kein Ventil fährt mehr auf einmal 60 → 17 %. Weiteres Drosseln geht in
+  den üblichen Abständen Schritt für Schritt. Öffnen bleibt unbegrenzt: Auskühlen ist schlimmer als Überwärmen.
+- **Wächter schweigt bei voll offenen Ventilen.** Liegt die Wirkung schon bei 100 % und der Raum ist trotzdem zu
+  kalt, gibt es kein „Auffällig“ mehr — mehr geht nur über die Heizkurve.
+- **Leitraum der Heizkurve ist der kälteste offene Raum.** Vorher gewann bei gleicher Wirkung ein Raum, dessen
+  Kennlinie schon bei 20 % voll ist und der am Mindest-Stellwert zu warm stand (Thea). Die Bewertung lautete dann
+  „passt“, obwohl das Wohnzimmer voll offen zu kalt war.
+
 ## Installation (HACS)
 
 1. HACS → ⋮ → **Benutzerdefinierte Repositories** → URL dieses Repos, Typ **Integration** → Hinzufügen.

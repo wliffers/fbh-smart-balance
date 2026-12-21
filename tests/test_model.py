@@ -227,6 +227,11 @@ def test_heating_verdict():
                             31, 5, 0.3)
     assert v.verdict == "hoch" and "zu warm" in v.text               # selbst der offene Leitraum zu warm
     assert ctl.heating_verdict([D("a", "A", 0, 1, 20, 20)], 31, 5, 0.3).verdict == ""
+    # 0.6.11: 20.12.: Thea am Minimum mit voller Kennlinie (+0,5 K) darf nicht Leitraum sein, das Wohnzimmer
+    # (99 % offen, −0,15 K) ist es
+    v = ctl.heating_verdict([D("th", "Thea", 0.5, 1.0, 20.5, 20), D("wz", "Wohnzimmer", -0.15, 0.99, 21.85, 20),
+                             D("k", "Küche", 0.3, 0.6, 20.8, 20)], 33, 7, 0.1)
+    assert v.leit == "wz" and v.verdict == "tief", v.text
 
 
 def test_hydraulic_distribution_is_kept():

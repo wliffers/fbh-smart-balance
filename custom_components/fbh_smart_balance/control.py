@@ -635,7 +635,11 @@ def heating_verdict(days: list[UnitDay], vl: float | None, out: float | None, to
     units = [{"unit": d.unit, "name": d.name, "dev": round(d.dev, 2), "u": round(d.u, 2)} for d in days]
     if len(days) < 3 or vl is None:
         return CurveVerdict("", None, None, "Noch zu wenig Daten (mindestens 3 Räume mit 12 Heizstunden).", units)
-    leit = max(days, key=lambda d: (round(d.u, 2), -d.dev))
+    # 0.6.11: Leitraum ist der kälteste unter den (fast) offenen Räumen. Vorher gewann bei gleicher Wirkung der
+    # Raum mit 100 %, auch wenn seine Kennlinie schon bei 20 % voll ist und er am Minimum zu warm steht (Thea).
+    open_days = [d for d in days if d.u >= 0.9]
+    leit = (min(open_days, key=lambda d: (d.dev, -d.u)) if open_days
+            else max(days, key=lambda d: (round(d.u, 2), -d.dev)))
     cold = [d for d in days if d.dev < -tol]
     if leit.u >= 0.9 and leit.dev < -tol:
         up = abs(leit.dev)

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "fbh_smart_balance"
-VERSION = "0.6.10"
+VERSION = "0.6.11"
 
 CONF_VL = "vl_entity"
 CONF_OUTDOOR = "outdoor_entity"
@@ -75,9 +75,11 @@ ACT_BAND_K = 0.3            # messen/loggen ab 0,1 K, aber erst ab hier wirklich
 WARM_EXTRA_K = 0.2          # 0.6.9: über Soll erst ab Toleranz + diesem Wert drosseln (Boden nicht auskühlen);
 #                             unter Soll bleibt es bei der engen Toleranz. Auskühlen ist schlimmer als Überwärmen.
 # 0.6.10: nicht wegen eines winzigen hochgerechneten Trends drosseln, und mildes Überschwingen flach lassen
-CATCH_TREND_K = 0.15        # erst ab diesem echten Anstieg (K/h) darf eine Vorhersage ein Drosseln auslösen
 SHALLOW_THROTTLE_K = 0.25   # mildes Überschwingen: höchstens so weit unter die Grundstellung drosseln (Boden geladen)
 SHALLOW_DEV_K = 0.7         # mild = bis Toleranz + Warmband + so viel über Soll; darüber (Fremdwärme) voll drosseln
+# 0.6.11: je Schritt ein Ventil höchstens so weit zu (Prozentpunkte). Ein Sprung 60 → 17 % nahm der Zone und der
+# Wärmepumpe für Stunden die Leistung (18./19.12.). Öffnen bleibt unbegrenzt: Auskühlen ist schlimmer.
+MAX_DOWN_PCT = 10.0
 SHALLOW_MAX_H = 4           # flach drosseln nur so lange nach Beginn eines Sonnen-/Fremdwärme-Hochs; danach voll (Grundstellung zu hoch)
 MIN_STEP_PCT = 3.0         # kleiner als das wird ein Ventil nicht verfahren (schont die thermischen Antriebe)
 OVERSHOOT_LOOK_H = 3.0     # Trend so weit vorausgedacht, damit die Automatik vor dem Soll bremst

@@ -2057,10 +2057,15 @@ async def test_0610_tiny_trend_does_not_throttle(hass: HomeAssistant, cfgdir, ha
         t = await run(mgr, hass, t, 45, freezer=freezer)
     assert mgr.pct(7) == before and "warmen Halteband" in st["why"]     # nicht gedrosselt
 
-    # echter Anstieg: +0,2 K und Trend +0,25 K/h → jetzt darf gedrosselt werden
+    # 0.6.11: auch ein echter Anstieg drosselt im warmen Band nicht (Vorhersage allein reicht nie)
     mgr._room_trend = lambda slug, minutes=120: 0.25 if slug == "thea" else 0.0
     for _ in range(4):
         set_ist(hass, "thea", 20.2)
+        t = await run(mgr, hass, t, 45, freezer=freezer)
+    assert mgr.pct(7) == before and "warmen Halteband" in st["why"]
+    # erst wirklich über dem warmen Band (+0,3 + 0,2 K) wird gedrosselt
+    for _ in range(4):
+        set_ist(hass, "thea", 20.7)
         t = await run(mgr, hass, t, 45, freezer=freezer)
     assert mgr.pct(7) < before
 
@@ -2103,3 +2108,78 @@ async def test_0610_records_holding_points(hass: HomeAssistant, cfgdir, hass_sto
     assert "3" in holds                                                 # Bucket für 3 °C außen
     assert holds["3"]["weiche"] == 34.5 and 0.0 < holds["3"]["u"] <= 1.0 and holds["3"]["n"] >= 1
     assert any(e["raum"] == "Thea" and "Haltepunkt gelernt" in e["text"] for e in logs(mgr, "Haltepunkt"))
+
+
+def zone_like_1812(hass, mgr):
+    """Wohnzimmer-Zone wie am 18.12.: Kennlinien aus dem Betrieb (voll ab 50 %), Ventile offen."""
+    from custom_components.fbh_smart_balance.control import Curve
+    pcts = {12: 50.0, 14: 50.0, 16: 60.0, 1: 55.0, 8: 50.0}
+    for v, p in pcts.items():
+        mgr.data["vcurve"][str(v)] = {"active": Curve(0, 50, 0.3, "Betrieb", 0.04).as_dict()}
+        mgr.settings.setdefault("min_pct", {})[str(v)] = 15
+        hass.states.async_set(KNX_DEFAULT[v], str(p))
+        mgr.data["knx_set"][str(v)] = p
+        mgr.data["knx_last"][str(v)] = p
+    st = mgr.data["auto"]["eg_offen"]
+    st.pop("hold", None)
+    st.update({"u": 1.0, "base": 1.0})
+    return pcts
+
+
+# ---------------------------------------------------------------- 0.6.11: kein Vorhersage-Drosseln, kleine Schritte zu
+
+async def test_0611_zone_prediction_does_not_throttle(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    """18./19.12.: Wohnzimmer 22,1 (+0,1), Trend +0,15 K/h, Toleranz 0,1 → früher drei Ventile auf 17 %. Jetzt nicht."""
+    mgr, t = await elw_setup(hass, hass_storage, freezer, ist=22.0)
+    mgr.settings["tolerance"] = 0.1
+    st = mgr.data["auto"]["eg_offen"]
+    st.update({"last": (t - timedelta(hours=10)).isoformat(), "last_dir": 1})
+    mgr._room_trend = lambda slug, minutes=120: 0.2 if slug == "wohnzimmer" else 0.0
+    zone_like_1812(hass, mgr)
+    before = {v: mgr.pct(v) for v in (1, 8, 12, 14, 16)}
+    for _ in range(6):
+        set_ist(hass, "wohnzimmer", 22.15)
+        set_ist(hass, "diele_wohnzimmer", 22.15)
+        t = await run(mgr, hass, t, 45, freezer=freezer)
+    assert {v: mgr.pct(v) for v in before} == before, st["why"]
+    assert "warmen Halteband" in st["why"]
+
+
+async def test_0611_throttle_step_is_capped_per_valve(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    """Ein Drosselschritt fährt kein Ventil mehr als 10 %-Punkte zu, auch wenn die Kennlinie mehr erlaubt."""
+    from custom_components.fbh_smart_balance.const import MAX_DOWN_PCT
+    mgr, t = await elw_setup(hass, hass_storage, freezer, ist=22.0)
+    mgr.settings["tolerance"] = 0.1
+    st = mgr.data["auto"]["eg_offen"]
+    st.update({"last": (t - timedelta(hours=10)).isoformat(), "last_dir": 1})
+    mgr._room_trend = lambda slug, minutes=120: 0.0
+    zone_like_1812(hass, mgr)
+    seen = []
+    for _ in range(10):
+        before = {v: mgr.pct(v) for v in (1, 8, 12, 14, 16)}
+        set_ist(hass, "wohnzimmer", 23.0)                               # +1 K: muss drosseln
+        set_ist(hass, "diele_wohnzimmer", 23.0)
+        t = await run(mgr, hass, t, 45, freezer=freezer)
+        for v, p in before.items():
+            assert p - mgr.pct(v) <= MAX_DOWN_PCT + 0.5, (v, p, mgr.pct(v), st["why"])
+            seen.append(p - mgr.pct(v))
+    assert max(seen) > 0                                                 # es wurde wirklich gedrosselt
+
+
+async def test_0611_watchdog_quiet_when_valves_fully_open(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    """17.12. 07:04: ELW −0,2 K, Wirkung 100 % (V2 38 % knapp unter 'voll ab 40'): kein 'Auffällig' mehr."""
+    from custom_components.fbh_smart_balance.control import Curve
+    mgr, t = await elw_setup(hass, hass_storage, freezer, pcts=(38.0, 70.0, 55.0), u=1.0, base=0.57, ist=21.8)
+    mgr.settings["tolerance"] = 0.1
+    mgr.data["vcurve"]["2"] = {"active": Curve(20, 40, 2.0, "Betrieb", 0.01).as_dict()}
+    mgr.data["vcurve"]["3"] = {"active": Curve(1, 70, 0.3, "Betrieb", 0.01).as_dict()}
+    mgr.data["vcurve"]["4"] = {"active": Curve(0, 55, 0.3, "Betrieb", 0.01).as_dict()}
+    st = mgr.data["auto"][ELW]
+    st.update({"u": 1.0, "last": (t - timedelta(hours=4)).isoformat(), "last_dir": 1,
+               "stuck": (t - timedelta(hours=5)).isoformat()})
+    mgr._room_trend = lambda slug, minutes=120: 0.07 if slug == ELW else 0.0
+    for _ in range(4):
+        hass.states.async_set(ROOM_BY_SLUG[ELW]["temp"], "21.8")
+        t = await run(mgr, hass, t, 45, freezer=freezer)
+    assert not [e for e in logs(mgr, "Auffällig") if "erzwungen" in e["text"]], st["why"]
+    assert st.get("stuck") is None

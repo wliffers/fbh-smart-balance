@@ -27,7 +27,7 @@ from .const import (
     AMB_DEFAULT,
     AUTO_CHECK_MIN,
     WARM_EXTRA_K,
-    CATCH_TREND_K,
+    MAX_DOWN_PCT,
     SHALLOW_THROTTLE_K,
     SHALLOW_DEV_K,
     SHALLOW_MAX_H,
@@ -2890,11 +2890,12 @@ class Manager:
         rooms = self.unit_rooms(unit)
         outside = False
         cold_danger = False             # nur die kalte Seite ist gefährlich (Estrich kühlt aus) → nur sie weckt den Wächter
+        maxed = False                   # 0.6.11: Ventile schon voll offen → mehr geht nicht, der Wächter schweigt
 
         def wait(why: str, legit: bool = False) -> None:
             """Nothing is sent. legit: nothing to do or nothing possible; otherwise the watchdog counts the time."""
             st["why"] = why
-            if legit or not cold_danger:
+            if legit or not cold_danger or maxed:
                 st.pop("stuck", None)
                 return
             first = dt_util.parse_datetime(st.get("stuck") or "")
@@ -2968,6 +2969,7 @@ class Manager:
             u_now = self._u_for(current, curves, mins, shares, weights)
             st["u"] = u_now
         u_floor = self._u_for(plan(0.0), curves, mins, shares, weights)     # darunter bewegt sich kein Ventil mehr
+        maxed = u_now >= 0.99 or all(curves[v].u(current[v]) >= 0.999 for v in valves)
         if st.get("base") is None:
             st.update({"base": round(u_now, 3), "base_t": now.isoformat(), "acc": [0.0, 0]})
         base = float(st["base"])
@@ -3169,11 +3171,10 @@ class Manager:
             return wait(f"{reason}. Bleibt bei {now_txt}.", not outside)
         direction = 1 if (new_u > u_now or (new_u == u_now and sum(pcts.values()) > sum(current.values()))) else -1
         cold_open = direction > 0 and dev < -tol
-        # leichtes Überschwingen (bis +warm) nicht wegdrosseln: der Boden soll geladen bleiben. Eine Vorhersage
-        # darf nur drosseln, wenn der Raum wirklich steigt (CATCH_TREND_K) — ein Mini-Trend ist Rauschen.
-        rising = trend is not None and trend >= CATCH_TREND_K
-        if direction < 0 and not force and dev <= warm and not (keep > soll + warm and rising):
-            # Erst ab echtem Hoch (Fremdwärme) oder absehbar und wirklich steigend wird gedrosselt.
+        # leichtes Überschwingen (bis +warm) nicht wegdrosseln: der Boden soll geladen bleiben. 0.6.11: auch keine
+        # Vorhersage drosselt im warmen Band (18./19.12.: Trend +0,15 K/h bei +0,1 K → Zone zu, abends 21,6 °C).
+        # Gedrosselt wird erst, wenn der Raum wirklich über +warm liegt.
+        if direction < 0 and not force and dev <= warm:
             return wait(f"{reason}. Im warmen Halteband bis +{_de(warm)} K: nicht drosseln, der Boden bleibt geladen.",
                         True)
         if pause and direction < 0:
@@ -3205,8 +3206,12 @@ class Manager:
                 return wait(f"{reason}. Der Raum bewegt sich schon Richtung Soll: kein weiterer Schritt.", True)
         sent: dict[int, float] = {}
         limited = []
+        capped = []
         for v in valves:
             p = pcts[v]
+            if p < current[v] - MAX_DOWN_PCT:
+                p = current[v] - MAX_DOWN_PCT       # 0.6.11: nie mehr als MAX_DOWN_PCT auf einmal zu
+                capped.append(v)
             if p < current[v]:
                 allowed, why = self._safe(v, p, "Automatik")
                 if why:
@@ -3221,15 +3226,18 @@ class Manager:
                 self._send_pct(v, p)
                 self.data["changed"][str(v)] = now.isoformat()
                 self.data["step"][str(v)] = {"d": round(p - current[v]), "t": now.isoformat()}
-        u_sent = new_u if not limited else self._u_for(sent, curves, mins, shares, weights)
+        u_sent = new_u if not (limited or capped) else self._u_for(sent, curves, mins, shares, weights)
         st.update({"u": round(u_sent, 3), "last": now.isoformat(), "last_dir": direction})
         st.pop("stuck", None)
         to = f", damit erwartet {_de(pred, 2)} °C" if mode == "Modell" else ""
         new_txt = " · ".join(f"V{v} {sent[v]:.0f} %" for v in valves)
         corr_now = u_sent - base
+        cap_txt = (f". Höchstens {MAX_DOWN_PCT:.0f} %-Punkte je Schritt zu: " + ", ".join(f"V{v}" for v in capped)
+                   if capped else "")
         text = (f"{reason}{to}. Stellwert {now_txt} → {new_txt} (Wirkung {u_now * 100:.0f} → {u_sent * 100:.0f} %, "
                 f"Grundstellung {base * 100:.0f} %, Korrektur {corr_now * 100:+.0f} %)"
-                f"{'. Begrenzt: ' + '; '.join(limited) if limited else ''}.")
+                f"{'. Begrenzt: ' + '; '.join(limited) if limited else ''}"
+                f"{cap_txt}.")
         st["why"] = text
         self.log("Automatik", unit, f"{mode}: {text}",
                  before=" ".join(f"{current[v]:.0f}" for v in valves), after=" ".join(f"{sent[v]:.0f}" for v in valves))
