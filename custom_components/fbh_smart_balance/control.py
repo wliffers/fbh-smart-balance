@@ -615,6 +615,7 @@ class UnitDay:
     u: float            # Wirkung der Ventile (1 = alles offen)
     t: float            # Raumtemperatur
     n: int
+    at_min: bool = False    # überwiegend am Mindest-Stellwert
 
 
 @dataclass
@@ -637,9 +638,12 @@ def heating_verdict(days: list[UnitDay], vl: float | None, out: float | None, to
         return CurveVerdict("", None, None, "Noch zu wenig Daten (mindestens 3 Räume mit 12 Heizstunden).", units)
     # 0.6.11: Leitraum ist der kälteste unter den (fast) offenen Räumen. Vorher gewann bei gleicher Wirkung der
     # Raum mit 100 %, auch wenn seine Kennlinie schon bei 20 % voll ist und er am Minimum zu warm steht (Thea).
-    open_days = [d for d in days if d.u >= 0.9]
+    # 0.6.12: ein Raum am Mindest-Stellwert ist nie Leitraum, egal was seine Kennlinie dort behauptet. Nur wenn alle
+    # Räume dort stehen, zählen sie (dann ist der Vorlauf wirklich zu hoch).
+    free = [d for d in days if not d.at_min] or days
+    open_days = [d for d in free if d.u >= 0.9]
     leit = (min(open_days, key=lambda d: (d.dev, -d.u)) if open_days
-            else max(days, key=lambda d: (round(d.u, 2), -d.dev)))
+            else max(free, key=lambda d: (round(d.u, 2), -d.dev)))
     cold = [d for d in days if d.dev < -tol]
     if leit.u >= 0.9 and leit.dev < -tol:
         up = abs(leit.dev)

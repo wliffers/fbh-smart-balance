@@ -28,6 +28,17 @@ from .const import (
     AUTO_CHECK_MIN,
     WARM_EXTRA_K,
     MAX_DOWN_PCT,
+    THROTTLE_GAP_MIN,
+    CATCH_DEV_K,
+    OVER_AFTER_MIN,
+    OVER_BLOCK_H,
+    OVER_JUDGE_H,
+    OVER_KEEP_DAYS,
+    OVER_PV_KW,
+    OVER_RISE_K,
+    OVER_STEP_MIN,
+    OVER_STEP_PCT,
+    OVER_SUN_H,
     SHALLOW_THROTTLE_K,
     SHALLOW_DEV_K,
     SHALLOW_MAX_H,
@@ -346,7 +357,7 @@ class Manager:
                                      "durch Sonne bleibt, der Boden kühlt nicht aus), unter Soll bleibt die Regelung "
                                      "eng. Das Protokoll enthält jetzt alle Werte der Wärmepumpe, auch die "
                                      "Weichentemperatur.")
-        if (old_version and old_version.startswith("0.6.") and old_version not in ("0.6.9", "0.6.10")
+        if (old_version in ("0.6.0", "0.6.1", "0.6.2", "0.6.3", "0.6.4", "0.6.5", "0.6.6", "0.6.7", "0.6.8", "0.6.9")
                 and data.get("preset_060")):
             self.log("System", None, "Version 0.6.10: Ein winziger Trend löst kein Drosseln mehr aus, und leichtes "
                                      "Überschwingen wird nur flach gedrosselt (der Boden bleibt geladen, der Raum "
@@ -649,7 +660,15 @@ class Manager:
         return any(self._text(e) == "on" for e in ents)
 
     def vcurve(self, v: int) -> Curve:
-        return Curve.from_dict((self.data["vcurve"].get(str(v)) or {}).get("active"))
+        """Active curve. A proven "not yet full at x %" (0.6.12) holds against every newly fitted curve for a while."""
+        entry = self.data["vcurve"].get(str(v)) or {}
+        c = Curve.from_dict(entry.get("active"))
+        low = entry.get("p1_min")
+        if low and float(low["p"]) > c.p1:
+            t = dt_util.parse_datetime(low.get("t") or "")
+            if t is not None and dt_util.utcnow() - t < timedelta(days=OVER_KEEP_DAYS):
+                c.p1 = float(low["p"])
+        return c
 
     def curve_done(self, v: int) -> bool:
         """Kennlinie gilt als fertig gelernt: aus Betrieb/Lernlauf, gut angepasst, genug Stützstellen.
@@ -673,6 +692,8 @@ class Manager:
             st["last"] = None
             st["last_dir"] = None
             st["chk"] = None
+            st.pop("over", None)
+            st.pop("full_t", None)
         if unit in self.data["probe"]:
             self._probe_end(unit, "Soll/Fenster geändert")
 
@@ -1222,6 +1243,7 @@ class Manager:
             self.log("Kennlinie", slug, f"V{v}: Vorschlag übernommen ({self._curve_txt(c)}).", valve=v)
         elif action == "reset":
             entry["active"], entry["cand"] = None, None
+            entry.pop("p1_min", None)
             self.log("Kennlinie", slug, f"V{v}: zurück auf die Annahme ({self._curve_txt(DEFAULT_CURVE)}).", valve=v)
         else:
             raise ValueError("Aktion accept oder reset")
@@ -1740,7 +1762,8 @@ class Manager:
                 continue
             entry["pts"] = [[p, round(q, 3)] for p, q in pts]
             curve.t = now.isoformat()
-            if (old.src, old.p0, old.p1, old.g) == ("Betrieb", curve.p0, curve.p1, curve.g):
+            raw = Curve.from_dict(entry.get("active"))      # ohne die Untergrenze, sonst gilt sie jedes Mal als neu
+            if (raw.src, raw.p0, raw.p1, raw.g) == ("Betrieb", curve.p0, curve.p1, curve.g):
                 continue
             self._activate_curve(v, curve)
             self.log("Kennlinie", VALVES[v]["room"],
@@ -1809,7 +1832,7 @@ class Manager:
                 return
             auto = self.data["auto"].get(unit) or {}
             valves = self.unit_valves(unit)
-            if unit in probes or not auto.get("on") or not valves:
+            if unit in probes or not auto.get("on") or not valves or auto.get("over"):
                 continue
             hold = dt_util.parse_datetime(auto.get("hold") or "")
             last = dt_util.parse_datetime(self.data["probe_t"].get(unit) or "")
@@ -2598,7 +2621,14 @@ class Manager:
             if len(pts) < EVAL_DAY_MIN_HOURS:
                 continue
             t = mean(p[0] for p in pts)
-            days.append(UnitDay(unit, self.unit_name(unit), t - mean(solls), mean(p[1] for p in pts), t, len(pts)))
+            # 0.6.12: steht der Raum überwiegend am Mindest-Stellwert, sagt seine Wirkung nichts über den Bedarf
+            valves = self.unit_valves(unit)
+            pcts = [h.get("p") or {} for h in heat]
+            pcts = [p for p in pcts if all(str(v) in p for v in valves)]
+            low = [p for p in pcts if all(p[str(v)] <= self.min_pct(v) + 0.5 for v in valves)]
+            at_min = bool(pcts) and len(low) >= 0.5 * len(pcts)
+            days.append(UnitDay(unit, self.unit_name(unit), t - mean(solls), mean(p[1] for p in pts), t, len(pts),
+                                at_min))
         res = heating_verdict(days, mean(vls) if vls else None, mean(outs) if outs else None,
                               float(self.settings["tolerance"]))
         old = self.data.get("curve_eval") or {}
@@ -2880,6 +2910,106 @@ class Manager:
                 return float(steady[0])
         return None
 
+    def _over_move(self, unit: str, st: dict[str, Any], now: datetime, current: dict[int, float],
+                   target: dict[int, float], text: str) -> str:
+        """Send the positions of the opening trial and write them down. Returns the text for the panel."""
+        for v, p in target.items():
+            if abs(p - current[v]) >= 0.5:
+                self._send_pct(v, p)
+                self.data["changed"][str(v)] = now.isoformat()
+                self.data["step"][str(v)] = {"d": round(p - current[v]), "t": now.isoformat()}
+        self.data.setdefault("day", {}).setdefault(unit, {"dev": 0.0, "n": 0, "vl": 0.0, "steps": 0})["steps"] += 1
+        up = sum(target.values()) > sum(current.values())
+        st["over"].update({"set": {str(v): p for v, p in target.items()}, "t": now.isoformat()})
+        st.update({"last": now.isoformat(), "last_dir": 1 if up else -1})
+        text = (f"{text} Stellwert {' · '.join(f'V{v} {p:.0f} %' for v, p in current.items())} → "
+                f"{' · '.join(f'V{v} {p:.0f} %' for v, p in target.items())}.")
+        self.log("Automatik", unit, f"Weiter öffnen: {text}",
+                 before=" ".join(f"{p:.0f}" for p in current.values()),
+                 after=" ".join(f"{p:.0f}" for p in target.values()))
+        return text
+
+    def _over_open(self, unit: str, st: dict[str, Any], now: datetime, current: dict[int, float],
+                   curves: dict[int, Curve], ist: float, dev: float, tol: float, warm: float, pause: bool, pv: float,
+                   head: str) -> str | None:
+        """0.6.12: too cold although the curve calls the valves full: open further and see whether the room answers.
+
+        Rises: the curve was too short, "full from" moves up. No answer up to 100 %: back, it is the heating curve.
+        Returns the reason if this check is done here, None if the normal control goes on.
+        """
+        if pv > OVER_PV_KW:
+            st["sun_t"] = now.isoformat()
+        sun_t = dt_util.parse_datetime(st.get("sun_t") or "")
+        sun = sun_t is not None and now - sun_t < timedelta(hours=OVER_SUN_H)
+        over = st.get("over")
+        if over and {int(k) for k in over["set"]} == set(current) and all(
+                abs(current[int(k)] - p) <= PCT_TOL for k, p in over["set"].items()):
+            began = {int(k): float(p) for k, p in over["from"].items()}
+            if over.get("back"):                    # ohne Wirkung: in Schritten zurück
+                down = {v: max(began[v], current[v] - MAX_DOWN_PCT) for v in current}
+                if all(abs(down[v] - current[v]) < 0.5 for v in current):
+                    st.pop("over")
+                    return None
+                return self._over_move(unit, st, now, current, down, f"{head}. Mehr Öffnung hat nichts gebracht, zurück.")
+            if over.pop("air", None):               # gelüftet: neuer Vergleichswert, neue Wartezeit
+                over.update({"ist0": round(ist, 2), "t": now.isoformat()})
+            if dev > warm:
+                st.pop("over")                      # warm genug: ab hier regelt wieder die normale Automatik
+                return None
+            if pause:
+                return f"{head}. Versuch über die Kennlinie hinaus läuft, wartet auf den Heizbetrieb."
+            since = now - (dt_util.parse_datetime(over["t"]) or now)
+            if ist - float(over["ist0"]) >= OVER_RISE_K - 1e-6 and not sun:
+                for v, p in current.items():
+                    if p > curves[v].p1 + 0.5:
+                        self.data["vcurve"].setdefault(str(v), {})["p1_min"] = {"p": p, "t": now.isoformat()}
+                was, rose = " · ".join(f"V{v} {p:.0f} %" for v, p in began.items()), ist - float(over["ist0"])
+                st.pop("over")
+                st.pop("full_t", None)
+                st["u"] = None
+                self._fit_models()
+                text = (f"mehr Öffnung hilft, der Raum ist um {_de(rose)} K gestiegen. Bei {was} war noch nicht voll "
+                        f"offen: „voll ab“ jetzt {' · '.join(f'V{v} {self.vcurve(v).p1:.0f} %' for v in current)}")
+                self.log("Kennlinie", unit, text[0].upper() + text[1:] + ".")
+                return f"{head}: {text}."
+            top = all(p >= 99.5 for p in current.values())
+            if since >= timedelta(hours=OVER_JUDGE_H) and not sun:
+                if dev >= -tol:                     # hält, ohne klar gestiegen zu sein: Stellung bleibt, nichts gelernt
+                    st.pop("over")
+                    return None
+                if top:
+                    st["over_block"] = (now + timedelta(hours=OVER_BLOCK_H)).isoformat()
+                    st.pop("full_t", None)
+                    over["back"] = True
+                    self.log("Kennlinie", unit, f"Ganz geöffnet und der Raum ist trotzdem nicht wärmer geworden "
+                                                f"({_de(ist)} °C). Die Kennlinie stimmt, mehr geht nur über die Heizkurve.")
+                    down = {v: max(began[v], current[v] - MAX_DOWN_PCT) for v in current}
+                    return self._over_move(unit, st, now, current, down,
+                                           f"{head}. Mehr Öffnung hat nichts gebracht, zurück.")
+            if dev >= -tol or top or since < timedelta(minutes=OVER_STEP_MIN) - timedelta(seconds=30):
+                delta = round(ist - float(over["ist0"]), 1) + 0.0
+                return (f"{head}. Weiter geöffnet als laut Kennlinie nötig, die App beobachtet, ob der Raum darauf "
+                        f"reagiert (bisher {f'{delta:+.1f}'.replace('.', ',')} K).")
+        else:
+            st.pop("over", None)                    # von Hand oder anders gestellt: der Versuch ist vorbei
+            block = dt_util.parse_datetime(st.get("over_block") or "")
+            if dev >= -tol or not all(curves[v].u(p) >= 0.999 for v, p in current.items()):
+                st.pop("full_t", None)
+                return None
+            if pause or all(p >= 99.5 for p in current.values()) or (block is not None and now < block):
+                return None
+            first = dt_util.parse_datetime(st.get("full_t") or "")
+            if first is None:
+                st["full_t"] = now.isoformat()
+                return None
+            if now - first < timedelta(minutes=OVER_AFTER_MIN) - timedelta(seconds=30):
+                return None
+            st.pop("full_t", None)                  # ein späterer Versuch wartet wieder von vorn
+            st["over"] = {"from": {str(v): p for v, p in current.items()}, "ist0": round(ist, 2)}
+        up = {v: min(100.0, p + OVER_STEP_PCT) for v, p in current.items()}
+        return self._over_move(unit, st, now, current, up,
+                               f"{head}. Zu kalt, obwohl die Ventile laut Kennlinie voll offen sind.")
+
     def _auto_unit(self, unit: str, now: datetime) -> None:
         st = self.data["auto"][unit]
         chk = dt_util.parse_datetime(st.get("chk") or "")
@@ -2926,6 +3056,8 @@ class Manager:
             self._probe_end(unit, f"läuft seit über {PROBE_MAX_H} h")
         hold = dt_util.parse_datetime(st.get("hold") or "")
         if hold is not None and now < hold:
+            st.pop("over", None)
+            st.pop("full_t", None)
             return wait(f"Von Hand gestellt, Automatik pausiert bis {dt_util.as_local(hold).strftime('%H:%M')}.", True)
         current: dict[int, float] = {}
         for v in valves:
@@ -2996,6 +3128,9 @@ class Manager:
                              after=" ".join(f"{pcts[v]:.0f}" for v in valves))
                 st.update({"u": round(back, 3), "last": now.isoformat(), "last_dir": 1})
             self._unstall(st, "ist")
+            st.pop("full_t", None)
+            if st.get("over"):
+                st["over"]["air"] = True        # danach neu messen: der Vergleichswert gilt nicht mehr
             return wait("Raum pausiert oder Lüften erkannt.", True)
         # Pause der Heizung (Warmwasser, Abtauen): die Raumtemperatur gilt weiter. Ein zu kalter Raum darf schon
         # öffnen, dann kommt die Wärme sofort an, wenn die Heizung wieder läuft. Alles andere wartet (0.6.7).
@@ -3078,11 +3213,17 @@ class Manager:
         if u_now < back - 0.01:
             if dev < -tol and steady is not None:
                 catch = "zu kalt und gedrosselt"
-            elif ep is not None and ep.get("ext") and float(ep["peak"]) >= CATCH_PEAK_K and (
-                    dev <= 0.1 or (trend is not None and trend < 0 and proj <= soll)):
+            elif (ep is not None and ep.get("ext") and float(ep["peak"]) >= CATCH_PEAK_K
+                    and dev <= CATCH_DEV_K + 1e-6):
+                # 0.6.12: nicht mehr auf Vorhersage. Nach dem Lüften täuscht der Trend (23.12.: Bad +0,3 K → 30 auf 60 %)
                 catch = f"nach dem Hoch (+{_de(float(ep['peak']))} K) fällt der Raum, in {OVERSHOOT_LOOK_H:.0f} h etwa {_de(proj)} °C"
-        if ep is not None and dev <= 0.1:
+        if ep is not None and dev <= CATCH_DEV_K + 1e-6:
             st.pop("ep", None)
+        if not catch:
+            over = self._over_open(unit, st, now, current, curves, ist, dev, tol, warm, pause, pv,
+                                   f"Raum {_de(ist, 2)} °C{where}, Soll {_de(soll)} °C")
+            if over:
+                return wait(over, True)
         far = False
         if catch:
             # Abfang: nicht warten, bis der Raum unter Soll liegt, und nicht in kleinen Schritten zurück
@@ -3162,12 +3303,16 @@ class Manager:
             if keep > soll + tol and all(current[v] <= mins[v] + 0.5 for v in valves):
                 return wait(f"{reason}. Am Mindest-Stellwert: mit diesen Ventilen geht nicht weniger. "
                             f"Mindest-Stellwert oder Heizkurve prüfen.", True)
+            tried = (dt_util.parse_datetime(st.get("over_block") or "") or now) > now
+            tried = tried or all(current[v] >= 99.5 for v in valves)
+            more = ("mehr geht nur über die Heizkurve" if tried
+                    else f"bleibt es {OVER_AFTER_MIN // 60} h zu kalt, wird trotzdem weiter geöffnet")
             if keep < soll - tol and all(curves[v].u(current[v]) >= 0.999 for v in valves):
-                return wait(f"{reason}. Ventile voll offen: mehr geht nur über die Heizkurve.", True)
+                return wait(f"{reason}. Ventile laut Kennlinie voll offen: {more}.", True)
             if dev > tol and all(current[v] <= mins[v] + 0.5 for v in valves):
                 return wait(f"{reason}. Am Mindest-Stellwert, der Raum ist über Soll.", True)
             if dev < -tol and all(curves[v].u(current[v]) >= 0.999 for v in valves):
-                return wait(f"{reason}. Ventile voll offen, der Raum ist unter Soll.", True)
+                return wait(f"{reason}. Ventile laut Kennlinie voll offen, der Raum ist unter Soll: {more}.", True)
             return wait(f"{reason}. Bleibt bei {now_txt}.", not outside)
         direction = 1 if (new_u > u_now or (new_u == u_now and sum(pcts.values()) > sum(current.values()))) else -1
         cold_open = direction > 0 and dev < -tol
@@ -3186,6 +3331,8 @@ class Manager:
         elif mode == "Modell":
             if cold_open:
                 gap = min(gap, COLD_STEP_MIN)
+            if direction < 0 and st.get("last_dir") == -1:
+                gap = max(gap, THROTTLE_GAP_MIN)
             if mins_since is not None and mins_since < gap:
                 return wait(f"{reason}. Wartet: letzte Änderung vor {mins_since} min, Abstand mindestens {gap} min.")
         else:
@@ -3193,6 +3340,8 @@ class Manager:
             need = TREND_SAME_DIR_MIN if same else TREND_OTHER_DIR_MIN
             if same and far and (soll - ist) * direction > 0:
                 need = FAST_STEP_MIN        # deutlich daneben und nicht auf dem Weg: nicht drei Stunden warten
+                if direction < 0:
+                    need = max(need, THROTTLE_GAP_MIN)
             if cold_open:
                 need = min(need, COLD_STEP_MIN)     # zu kalt: Öffnen wird nicht ausgebremst
             if mins_since is not None and mins_since < need:

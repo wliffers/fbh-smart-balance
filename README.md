@@ -266,6 +266,22 @@ und der Raum lag abends bei 21,6–21,7 °C.
   Kennlinie schon bei 20 % voll ist und der am Mindest-Stellwert zu warm stand (Thea). Die Bewertung lautete dann
   „passt“, obwohl das Wohnzimmer voll offen zu kalt war.
 
+## Langsamer zu, weiter auf als die Kennlinie sagt (0.6.12)
+
+- **Zwei Stunden zwischen zwei Drosselschritten.** Das Raummodell durfte alle 30 Minuten drosseln und umging damit die
+  Schrittgrenze aus 0.6.11: am 23.12. gingen zwei Ventile in einer Stunde von 50 auf 22 %, nachts lag das Wohnzimmer
+  bei 21,6 °C. Öffnen wartet nie darauf.
+- **Abfang erst ab +0,1 K.** Der Rücksprung nach einem Hoch kommt, wenn der Raum höchstens 0,1 K über Soll liegt, und
+  nicht mehr auf Vorhersage. Nach dem Lüften täuschte der Trend: das Bad ging bei +0,3 K von 30 auf 60 %.
+- **„Voll offen“ wird geprüft statt geglaubt.** Ist ein Raum zwei Stunden zu kalt, obwohl die Ventile laut Kennlinie
+  voll offen sind, öffnet die Automatik alle zwei Stunden um 10 %-Punkte weiter. Steigt der Raum um 0,2 K, rückt
+  „voll ab“ in der Kennlinie nach oben und gilt 14 Tage als Untergrenze. Kommt bis 100 % keine Reaktion, geht es in
+  Schritten zurück, und mehr geht nur über die Heizkurve. Der nächste Versuch kommt frühestens nach einem Tag.
+  Bei Sonne (PV über 0,3 kW, bis vier Stunden danach) und nach dem Lüften wird nichts daraus gelernt.
+- **Räume am Mindest-Stellwert sind nie Leitraum** der Heizkurven-Bewertung. Thea stand bei 21 % und führte zur
+  falschen Empfehlung, den Vorlauf zu senken.
+- **Versionsmeldung:** nach einem Neustart erscheint kein alter Hinweis auf 0.6.10 mehr.
+
 ## Installation (HACS)
 
 1. HACS → ⋮ → **Benutzerdefinierte Repositories** → URL dieses Repos, Typ **Integration** → Hinzufügen.

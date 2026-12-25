@@ -232,6 +232,12 @@ def test_heating_verdict():
     v = ctl.heating_verdict([D("th", "Thea", 0.5, 1.0, 20.5, 20), D("wz", "Wohnzimmer", -0.15, 0.99, 21.85, 20),
                              D("k", "Küche", 0.3, 0.6, 20.8, 20)], 33, 7, 0.1)
     assert v.leit == "wz" and v.verdict == "tief", v.text
+    # 0.6.12: 23.12.: Thea am Mindest-Stellwert ist nicht Leitraum, auch wenn sonst kein Raum 90 % erreicht
+    v = ctl.heating_verdict([D("th", "Thea", 0.5, 1.0, 20.5, 20, True), D("wz", "Wohnzimmer", 0.0, 0.87, 22.0, 20),
+                             D("k", "Küche", 0.2, 0.85, 20.7, 20)], 32.7, 7, 0.1)
+    assert v.leit == "wz" and v.verdict == "passt", v.text
+    v = ctl.heating_verdict([D(x, x, 0.6, 1.0, 20.6, 20, True) for x in "abc"], 33, 7, 0.1)
+    assert v.verdict == "hoch"
 
 
 def test_hydraulic_distribution_is_kept():
