@@ -282,6 +282,82 @@ und der Raum lag abends bei 21,6–21,7 °C.
   falschen Empfehlung, den Vorlauf zu senken.
 - **Versionsmeldung:** nach einem Neustart erscheint kein alter Hinweis auf 0.6.10 mehr.
 
+## Stellplan gemeinsam prüfen, ruhigeres Panel, ehrlichere Kennzahlen (0.6.13)
+
+Aus einer Durchsicht von Code und Protokoll (Stand 27.12.2026). Im Haus hat keiner der Fehler bisher ausgelöst:
+die Durchflussgrenze wurde in sieben Tagen nie erreicht, die Tageszeilen waren vollständig.
+
+**Regelung**
+
+- **Durchfluss für den ganzen Schritt prüfen.** Bisher wurde jedes Ventil einzeln gegen die Grenze für den
+  Gesamtdurchfluss geprüft. Drosselten mehrere Kreise eines Raums im selben Schritt, rechnete jeder mit derselben
+  Reserve, und zusammen konnten sie unter die Grenze fallen. Jetzt teilen sich alle Drosselungen eines Schritts die
+  Reserve und werden im gleichen Verhältnis zurückgenommen. Das gilt auch für Tastschritte (Start, zweite Stufe,
+  Rückweg), das Ende eines Lernlaufs und den Rückweg nach „Weiter öffnen“.
+- **Eine Öffnung zählt erst, wenn der Aktor sie meldet.** Gesendet, aber noch nicht bestätigt, ist keine Reserve.
+- **Tageszeile immer vollständig.** Legte ein Stellschritt die Tageszeile eines Raums an, fehlte ein Zähler. Die nächste
+  Messung im Heizbetrieb brach dann ab, und die Automatik lief bis Mitternacht nicht mehr.
+- **Fensterkontakt ohne Zustand ist kein geschlossenes Fenster.** Meldet ein Kontakt länger als 10 Minuten nichts,
+  steht das einmal im Protokoll, im Panel und im Export (`?` in `<raum>_fenster`). Die Automatik wartet nicht
+  darauf: Lüften wird dann am Temperaturabfall erkannt. Ein bestätigt offenes Fenster hat immer Vorrang.
+- **Kontakte gelten für die ganze Zone.** Ein Kontakt, der nur an der Diele eingetragen war, wurde für die offene
+  Zone Wohnzimmer/Diele nie ausgewertet.
+- **Heizkurve: Soll von damals.** Der Rückblick über 24 Stunden rechnete mit der heutigen Wunschtemperatur. Nach
+  22 → 21,5 °C war der Raum rückwirkend „0,5 K zu warm“. Jetzt zählt je Stunde das Soll, das damals galt, und die
+  sechs Stunden nach einer Änderung zählen nicht mit.
+
+**Kennzahlen und Export**
+
+- **Tageszeile mit Zeit unter und über dem Regelband** und der längsten Kältephase. Ein Tagesmittel nahe 0 K
+  verdeckt eine kalte Nacht. Unter dem Band heißt: mehr als die Toleranz unter Soll. Darüber: mehr als Toleranz
+  + 0,2 K über Soll. Gezählt wird rund um die Uhr, außer beim Lüften.
+- **Neue Spalten** am Ende: `grenze_durchfluss` (eingestellte Grenze in %) und `durchfluss_bestaetigt` (der
+  Gesamtdurchfluss, mit dem die Prüfung rechnet).
+
+**Panel**
+
+- Abfragen nur, solange das Panel zu sehen ist. Beim Zurückkehren kommen sofort aktuelle Werte. Die Heizung misst
+  und regelt unabhängig davon weiter.
+- Solange eine Anfrage läuft, startet keine zweite. Eine verspätete Antwort überschreibt nichts Neueres.
+- Während einer offenen Eingabe wird nichts neu gezeichnet.
+- Bleibt die Anzeige gleich, wird nichts ersetzt: Scrollposition und Animationen bleiben stehen. Das Stylesheet wird
+  nur noch einmal eingelesen.
+
+Tests: `python -m pytest` und `node --test tests/fbh-panel.test.cjs`.
+
+## Verdichter mitzählen, alle Werte der Wärmepumpe, ehrlichere Kennlinien (0.6.14)
+
+Grundlage ist die Entitäten-Liste aus Home Assistant vom 27.12.2026.
+
+- **Verdichter.** Die Weishaupt meldet weder Verdichterstarts noch Betriebsstunden, und ihre eigenen Werte kommen nur
+  alle fünf Minuten. Die App zählt deshalb über den Stromzähler der Heizung (`sensor.heizung_gesamtleistung`), sobald
+  er sich ändert: ab 300 W läuft der Verdichter, bis 200 W steht er. In drei Wochen Protokoll lag keine einzige
+  Messung dazwischen (läuft ab 450 W, steht bei 38–111 W). Weniger als 60 Sekunden unter der Schwelle gelten als
+  Messfehler. Jeden Tag eine Zeile: Starts, Laufzeit, kürzester Lauf, Abtauungen. Im Export: `verdichter`,
+  `verdichter_starts_heute`, `verdichter_laufzeit_heute` (Minuten).
+- **Alles, was die Wärmepumpe meldet, steht im Export.** Neu: die Einstellung der Heizkurve (`heizkennlinie`,
+  `wp_raumsoll`, `wp_raumsoll_normal`, `wp_raumsoll_absenk`, `wp_sommer_winter`), `wp_vorlauf`, `wp_sauggas`,
+  `wp_luftansaug`, Wärme getrennt nach Heizen und Warmwasser, `az_monat`, `heizung_kwh_heute`, Sollwerte von Pumpe und
+  Volumenstrom, SG-Ready, Heizstab (Status, Schaltspiele, Stunden), Betriebsanzeige, Störmeldung, Fehler, Warnung,
+  Betriebsarten. Einen gemessenen Volumenstrom gibt es nicht, nur den Sollwert.
+- **Kontakte ohne Raum werden mitgeschrieben:** `kontakt_schlafbereich_elw`, `kontakt_terrasse`,
+  `kontakt_haustuer`. Die Regelung beachtet sie nicht. Zuordnen lassen sie sich je Raum im Panel.
+- **Kennlinie aus der Raumreaktion nur ab Modellgüte 0,5.** Vom 14. bis 27.12. wurden 21 Kennlinien bei Güte
+  0,14 bis 0,37 übernommen und widersprachen sich von Tag zu Tag (Wohnzimmer „voll ab“ 40, dann 50 %, Thea 50, dann
+  20 %, Wohnzimmer ELW 40, dann 30 %). Steht die Güte darunter, bleibt die bisherige Kennlinie, der Grund steht
+  beim Ventil.
+- **„Voll offen“ nie unter 50 %.** Gelernte Kennlinien nannten V2, V3, V4 und V7 schon bei 5 bis 31 % voll offen.
+  Der Rücklauf zeigt das Drosseln dort nicht (V2: 23,5 °C bei 15 % wie bei 50 %), Räume und Wärmepumpe schon: über
+  282 Heizstunden erklärt „voll ab 5 %“ die abgegebene Wärme am schlechtesten (R² 0,49), eine Wirkung, die bis 60 bis
+  100 % weiter steigt, am besten (0,59 bis 0,62). Folge bisher: Thea 0,2 K zu kalt, V7 bei 21 %, die App meldete „voll
+  offen“ und wartete zwei Stunden auf den Versuch. Jetzt nennt keine gelernte Kennlinie ein Ventil unter 50 % voll
+  offen. Gespeicherte Kennlinien werden beim ersten Start einmal angehoben (Eintrag „Kennlinie“). Grundstellung und
+  Haltepunkte werden dabei umgerechnet, sie meinen danach dieselben Stellwerte wie vorher; am Update selbst bewegt
+  sich kein Ventil. Bis 50 % öffnet die normale Automatik, darüber entscheidet weiter „Weiter öffnen“ am Raum. Ein
+  Lernlauf über den Rücklauf liefert damit meist keine Kennlinie mehr, der Grund steht beim Ventil. Der geschätzte
+  Gesamtdurchfluss liest sich dadurch etwa 6 Punkte niedriger (27.12.: 59 → 53 %).
+- **Kennzahlen können die Automatik nicht mehr anhalten.** Tageszeile und Verdichter-Statistik laufen abgesichert.
+
 ## Installation (HACS)
 
 1. HACS → ⋮ → **Benutzerdefinierte Repositories** → URL dieses Repos, Typ **Integration** → Hinzufügen.

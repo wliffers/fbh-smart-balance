@@ -121,10 +121,13 @@ V13_NIGHT = [  # Küche: Rücklauf liegt praktisch auf Raumtemperatur
 
 def test_curve_from_the_learning_run():
     c, why, pts = ctl.curve_from_return(V7_NIGHT)
-    assert c is not None and why == "" and c.src == "Lernlauf" and c.rmse <= ctl.CURVE_MAX_RMSE
     q = dict(pts)
-    assert q[100] == 1 and 0.85 < q[15] < 0.92 and q[40] > q[20]   # Wirkung fällt nur langsam
-    assert c.u(15) > 0.8 and c.u(100) == 1
+    assert q[100] == 1 and 0.85 < q[15] < 0.92 and q[40] > q[20]   # laut Rücklauf fällt die Wirkung nur langsam …
+    # … 0.6.14: genau das glaubt die App nicht mehr. "Bei 15 % noch 88 %" passt zu keiner Kennlinie mit "voll offen"
+    # ab 50 %, und Räume wie Wärmepumpe haben gezeigt, dass 15 bis 20 % stark gedrosselt ist
+    assert c is None and "Rücklauf zeigt das Drosseln hier nicht" in why and "50 %" in why
+    assert ctl.FULL_MIN_PCT == 50 and min(ctl.ROOM_GRID_P1) >= ctl.FULL_MIN_PCT
+    assert ctl.with_floor(ctl.Curve(0, 20, 0.5)).p1 == 50 and ctl.with_floor(ctl.Curve(5, 65, 1.0)).p1 == 65
     c, why, _ = ctl.curve_from_return(V13_NIGHT)
     assert c is None and "Raumreaktion" in why                        # Spreizung sagt hier nichts
     c, why, _ = ctl.curve_from_return(V7_NIGHT[:3])

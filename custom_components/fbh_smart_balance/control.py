@@ -23,6 +23,12 @@ FALLBACK_MIN_K = 0.1        # kleinste Abweichung, auf die ohne Modell reagiert 
 U_FLOOR = 0.02              # ein Kreis mit Stellwert > 0 gilt nie als ganz zu
 RL_ROOM_MIN_K = 1.5         # Rücklauf so nah an Raumtemperatur: Spreizung sagt nichts mehr über den Durchfluss
 CURVE_MAX_RMSE = 0.08       # Kennlinie aus dem Lernlauf nur bei so guter Anpassung
+# 0.6.14: keine gelernte Kennlinie darf "voll offen" unter diesem Stellwert behaupten. Der Rücklauf sieht das Drosseln
+# der getakteten Antriebe kaum (V2: 23,5 °C bei 15 % und 23,4 °C bei 50 %), die Räume und die Wärmepumpe schon:
+# ELW 13.12. bei 17 % ausgekühlt, Thea 25.12. von 21 auf 31 % um 0,3 K gestiegen, und über 282 Heizstunden erklärt
+# "voll ab 5 bis 30 %" die Wärmeleistung nicht besser als gar keine Ventil-Information (R² 0,49 bis 0,51 gegen
+# 0,56 bei gleichmäßig bis 50 % und 0,62 bis 80 %). Nach oben lernt nur der Raumversuch ("Weiter öffnen").
+FULL_MIN_PCT = 50.0
 
 # Reserve laut Heizlast (Normleistung der Fußbodenheizung / Raumheizlast)
 RESERVE_TIGHT = 1.25
@@ -146,6 +152,13 @@ class Curve:
 DEFAULT_CURVE = Curve()
 
 
+def with_floor(curve: Curve) -> Curve:
+    """No learned curve may call a valve fully open below FULL_MIN_PCT (0.6.14)."""
+    if curve.p1 < FULL_MIN_PCT:
+        curve.p1 = FULL_MIN_PCT
+    return curve
+
+
 def pct_to_u(pct: float, curve: Curve | None = None) -> float:
     """Share of full flow for a percent value (default curve until one is learned)."""
     return (curve or DEFAULT_CURVE).u(pct)
@@ -204,12 +217,14 @@ def curve_from_return(steps: list[dict[str, Any]]) -> tuple[Curve | None, str, l
     for (p_lo, q_lo), (p_hi, q_hi) in zip(out, out[1:]):
         if q_lo > q_hi + 0.15:
             return None, f"widersprüchlich: bei {p_lo:.0f} % mehr Wirkung als bei {p_hi:.0f} %", out
-    fit_ = _grid_fit(out, range(0, 31), range(5, 101, 5), (0.3, 0.4, 0.5, 0.6, 0.8, 1.0, 1.25, 1.5, 2.0, 2.5))
+    fit_ = _grid_fit(out, range(0, 31), range(int(FULL_MIN_PCT), 101, 5),
+                     (0.3, 0.4, 0.5, 0.6, 0.8, 1.0, 1.25, 1.5, 2.0, 2.5))
     if fit_ is None:
         return None, "keine Anpassung möglich", out
     curve, err = fit_
     if err > CURVE_MAX_RMSE:
-        return None, f"Messpunkte streuen zu stark (Abweichung {_de(err, 2)})", out
+        return None, (f"der Rücklauf zeigt das Drosseln hier nicht: die Messpunkte passen zu keiner Kennlinie mit "
+                      f"„voll offen“ ab {FULL_MIN_PCT:.0f} % (Abweichung {_de(err, 2)})"), out
     curve.src, curve.rmse = "Lernlauf", err
     if ref[0] < 100:
         curve.note = f"Vergleichsstufe {ref[0]:.0f} % gilt als voller Durchfluss"
@@ -255,13 +270,14 @@ def curve_from_points(steps: list[dict[str, Any]], assume: Curve) -> tuple[Curve
     if max(qs) - min(qs) < 0.1 * max(qs):
         return None, "Rücklauf reagiert in den bisherigen Stufen nicht: noch keine Aussage", out
     gs = (0.3, 0.4, 0.5, 0.6, 0.8, 1.0, 1.25, 1.5, 2.0, 2.5)
-    p1s = range(5, 101, 5) if full else (assume.p1,)
+    p1s = range(int(FULL_MIN_PCT), 101, 5) if full else (max(assume.p1, FULL_MIN_PCT),)
     fit_ = _grid_fit(out, range(0, 31), p1s, gs)
     if fit_ is None:
         return None, "keine Anpassung möglich", out
     curve, err = fit_
     if err > CURVE_MAX_RMSE:
-        return None, f"Messpunkte streuen zu stark (Abweichung {_de(err, 2)})", out
+        return None, (f"der Rücklauf zeigt das Drosseln hier nicht: die Messpunkte passen zu keiner Kennlinie mit "
+                      f"„voll offen“ ab {FULL_MIN_PCT:.0f} % (Abweichung {_de(err, 2)})"), out
     curve.src, curve.rmse = "Betrieb", err
     if not full:
         curve.note = f"bis {ref[0]:.0f} % gelernt, voll offen weiter angenommen bei {assume.p1:.0f} %"
@@ -269,7 +285,7 @@ def curve_from_points(steps: list[dict[str, Any]], assume: Curve) -> tuple[Curve
 
 
 ROOM_GRID_P0 = (0, 5, 10, 15, 20)
-ROOM_GRID_P1 = (20, 25, 30, 40, 50, 60, 80)
+ROOM_GRID_P1 = (50, 60, 80)          # 0.6.14: nicht unter FULL_MIN_PCT
 ROOM_GRID_G = (0.5, 1.0, 2.0)
 
 

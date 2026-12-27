@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "fbh_smart_balance"
-VERSION = "0.6.12"
+VERSION = "0.6.14"
 
 CONF_VL = "vl_entity"
 CONF_OUTDOOR = "outdoor_entity"
@@ -126,6 +126,9 @@ TREND_TURN_K = 0.03         # K/h: bewegt sich der Raum schon so schnell Richtun
 CURVE_CHECK_H = 24          # Kennlinien aus der Raumreaktion so oft prüfen
 EVAL_DAY_HOURS = 24         # Heizkurve: Mittel über so viele Stunden
 EVAL_DAY_MIN_HOURS = 12     # ... davon mindestens so viele mit Heizbetrieb je Raum
+EVAL_SOLL_SETTLE_H = 6      # 0.6.13: so viele Stunden nach einer geänderten Wunschtemperatur zählen nicht mit
+EVAL_SOLL_JUMP_K = 0.2      # ... ab dieser Änderung des Stundenmittels
+WINDOW_UNKNOWN_MIN = 10     # Fensterkontakt so lange ohne Zustand: Hinweis im Protokoll (nicht bei jedem Neustart)
 DEFAULT_PV = "sensor.gesamt_pv_erzeugniss"
 
 DEFAULT_SETTINGS: dict = {
@@ -307,5 +310,56 @@ EXTRA_STATES: list[tuple[str, str]] = [
     ("stoerung", "sensor.wh_system_evoblock_fehlerfrei"),
     ("heizstab", "sensor.wh_2_warmeerzeuger_evoblock_status_2_wez"),
 ]
+# ab 0.6.14, aus der Entitäten-Liste vom 27.12.2026: was die Weishaupt sonst noch meldet. Vor allem die Einstellung der
+# Heizkurve (Steilheit und Raumsoll der Wärmepumpe), damit jede Bewertung weiß, mit welcher Kurve gefahren wurde.
+EXTRA_SENSORS_5: list[tuple[str, str, int]] = [
+    ("heizkennlinie", "number.wh_heizkreis_evoblock_heizkennlinie", 2),
+    ("wp_raumsoll", "sensor.wh_heizkreis_evoblock_raumsolltemperatur", 1),
+    ("wp_raumsoll_normal", "number.wh_heizkreis_evoblock_raumsolltemperatur_normal", 1),
+    ("wp_raumsoll_absenk", "number.wh_heizkreis_evoblock_raumsolltemperatur_absenk", 1),
+    ("wp_sommer_winter", "number.wh_heizkreis_evoblock_sommer_winter_umschaltung", 1),
+    ("wp_vorlauf", "sensor.wh_warmepumpe_evoblock_vorlauftemperatur", 1),
+    ("wp_sauggas", "sensor.wh_warmepumpe_evoblock_verdichtersauggastemp", 1),
+    ("wp_luftansaug", "sensor.wh_system_evoblock_luftansaugtemperatur", 1),
+    ("waerme_heizen_heute", "sensor.wh_statistik_evoblock_heizen_energie_heute", 0),
+    ("waerme_ww_heute", "sensor.wh_statistik_evoblock_warmwasser_energie_heute", 0),
+    ("az_monat", "sensor.wh_statistik_evoblock_monatsarbeitszahl", 2),
+    ("heizung_kwh_heute", "sensor.heizung_verbrauch_tag", 2),              # eigener Stromzähler der Heizung
+    ("pumpe_soll_heizen", "sensor.wh_warmepumpe_evoblock_sollwert_pumpe_leistung_heizen", 0),
+    ("volumenstrom_soll_heizen", "sensor.wh_warmepumpe_evoblock_sollwert_volumenstrom_heizen", 2),   # Sollwert, keine Messung
+    ("sg_ready_1", "sensor.wh_eingange_ausgange_evoblock_sg_ready_1", 0),
+    ("sg_ready_2", "sensor.wh_eingange_ausgange_evoblock_sg_ready_2", 0),
+    ("heizstab_schaltspiele_1", "sensor.wh_2_warmeerzeuger_evoblock_schaltspiele_e_heizung_1", 0),
+    ("heizstab_schaltspiele_2", "sensor.wh_2_warmeerzeuger_evoblock_schaltspiele_e_heizung_2", 0),
+    ("heizstab_stunden_1", "sensor.wh_2_warmeerzeuger_evoblock_betriebsstunden_e1", 0),
+    ("heizstab_stunden_2", "sensor.wh_2_warmeerzeuger_evoblock_betriebsstunden_e2", 0),
+    ("esp_vorlauf_fbh", "sensor.esphome_heizungskeller_vorlauf_fu_bodenheizung", 1),   # am 27.12. nicht erreichbar
+]
+EXTRA_STATES_2: list[tuple[str, str]] = [
+    ("wp_betriebsanzeige", "sensor.wh_system_evoblock_betriebsanzeige"),
+    ("wp_stoermeldung", "sensor.wh_warmepumpe_evoblock_stormeldung"),
+    ("wp_fehler", "sensor.wh_system_evoblock_fehler"),
+    ("wp_warnung", "sensor.wh_system_evoblock_warnung"),
+    ("wp_ruhemodus", "sensor.wh_warmepumpe_evoblock_ruhemodus"),
+    ("wp_systembetriebsart", "select.wh_system_evoblock_systembetriebsart"),
+    ("wp_hk_betriebsart", "select.wh_heizkreis_evoblock_betriebsart"),
+    ("wp_pause_party", "select.wh_heizkreis_evoblock_pause_party"),
+    ("heizstab_1", "sensor.wh_2_warmeerzeuger_evoblock_status_e_heizung_1"),
+    ("heizstab_2", "sensor.wh_2_warmeerzeuger_evoblock_status_e_heizung_2"),
+    # Kontakte, die es gibt, die aber keinem Raum zugeordnet sind: nur mitgeschrieben, die Regelung beachtet sie nicht
+    ("kontakt_schlafbereich_elw", "binary_sensor.hmip_shutter_contact_tur_2"),
+    ("kontakt_terrasse", "binary_sensor.hmip_shutter_contact_invisible"),
+    ("kontakt_haustuer", "binary_sensor.hmip_turkontakt_haustur"),
+]
+# Verdichter: die Weishaupt hat keinen Startzähler, und ihre eigenen Werte kommen nur alle 5 min. Der Stromzähler der
+# Heizung meldet sofort. Drei Wochen Protokoll (5686 Messungen): läuft ab 450 W, steht bei 38–111 W, dazwischen nichts.
+COMP_POWER = "sensor.heizung_gesamtleistung"
+COMP_ON_W = 300.0           # ab hier läuft der Verdichter
+COMP_OFF_W = 200.0          # bis hier steht er
+COMP_DEBOUNCE_S = 60        # kürzer unter der Schwelle: Messfehler, kein Stopp
+COMP_GAP_MAX_S = 900        # länger ohne Messwert zählt nicht als Laufzeit (Neustart, Zähler weg)
+# 0.6.14: eine Kennlinie aus der Raumreaktion nur übernehmen, wenn das Raummodell wenigstens die Hälfte des Verlaufs
+# erklärt. 21 Übernahmen vom 14. bis 27.12. hatten alle Güte 0,14–0,37 und widersprachen sich von Tag zu Tag.
+CURVE_ROOM_MIN_R2 = 0.5
 
 EVENT_HEADER = ["zeit", "typ", "raum", "ventil", "text", "vorher", "nachher", "empfohlen"]

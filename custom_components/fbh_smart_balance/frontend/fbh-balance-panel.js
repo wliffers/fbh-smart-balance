@@ -42,6 +42,10 @@ const stepTag = (v, long = false) => {
   const up = st.d > 0;
   return `<span class="stp" style="color:${up ? "var(--warm)" : "var(--cold)"}" title="Letzter Schritt">${up ? "▲" : "▼"}${Math.abs(st.d)}${long ? " % vor " + ago(st.t) : ""}</span>`;
 };
+// einmal angelegt statt bei jedem Protokolleintrag neu (auf dem Wandtablet spürbar)
+const fmtClock = new Intl.DateTimeFormat("de-DE", { hour: "2-digit", minute: "2-digit" });
+const fmtStamp = new Intl.DateTimeFormat("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+const POLL_MS = 30000;
 const trendArrow = (t) => (t === null || t === undefined ? "" : t > 0.03 ? "↗" : t < -0.03 ? "↘" : "→");
 
 class FbhBalancePanel extends HTMLElement {
@@ -50,6 +54,15 @@ class FbhBalancePanel extends HTMLElement {
     this.attachShadow({ mode: "open" });
     this._s = { data: null, view: "home", room: null, layout: "auto", range: 7, note: "", error: "", tab: "rooms", win: {} };
     try { this._s.layout = localStorage.getItem("fbh_balance_layout") || "auto"; } catch (e) { /* ignore */ }
+    // Gerüst einmal: das Stylesheet wird nicht bei jeder Aktualisierung neu eingelesen, nur der Inhalt wechselt
+    this.shadowRoot.innerHTML = `<style>${CSS}</style><div class="wrap"></div>`;
+    this._wrap = this.shadowRoot.querySelector(".wrap");
+    this._html = null;      // zuletzt gezeigter Inhalt
+    this._req = 0;          // laufende Nummer jeder Anfrage
+    this._applied = 0;      // Nummer der Anfrage, deren Antwort gerade angezeigt wird
+    this._gen = 0;          // Sitzung: wechselt, wenn das Panel geschlossen wird
+    this._open = 0;         // Anfragen unterwegs
+    this._openT = 0;
     this.shadowRoot.addEventListener("click", (ev) => this._onClick(ev));
     this.shadowRoot.addEventListener("input", (ev) => {
       if (ev.target.dataset.a === "note") this._s.note = ev.target.value;
@@ -75,7 +88,10 @@ class FbhBalancePanel extends HTMLElement {
   set panel(p) { this._panel = p; }
 
   connectedCallback() {
-    this._timer = setInterval(() => this._load(), 30000);
+    this._onVis = () => this._visible();
+    document.addEventListener("visibilitychange", this._onVis);
+    this._startTimer();
+    if (this._hass) this._load();       // zurück im Panel: sofort den aktuellen Stand
     this._ro = new ResizeObserver(() => {
       const w = this.clientWidth;
       if (Math.abs((this._w || 0) - w) > 40) { this._w = w; this._render(); }
@@ -84,9 +100,31 @@ class FbhBalancePanel extends HTMLElement {
   }
 
   disconnectedCallback() {
-    clearInterval(this._timer);
+    this._stopTimer();
+    document.removeEventListener("visibilitychange", this._onVis);
+    this._gen += 1;                     // Antworten, die jetzt noch kommen, gehören zur alten Sitzung
+    this._open = 0;                     // und halten die erste Abfrage nach dem Wiederöffnen nicht auf
     if (this._ro) this._ro.disconnect();
   }
+
+  // Abfragen nur, solange das Panel zu sehen ist. Die Heizung misst und regelt unabhängig davon weiter.
+  _startTimer() {
+    this._stopTimer();
+    if (!document.hidden) this._timer = setInterval(() => this._load(), POLL_MS);
+  }
+
+  _stopTimer() {
+    if (this._timer) clearInterval(this._timer);
+    this._timer = null;
+  }
+
+  _visible() {
+    if (document.hidden) { this._stopTimer(); return; }
+    this._startTimer();
+    this._load();
+  }
+
+  get _editing() { return !!this._s.note || Object.keys(this._s.win).length > 0; }
 
   get _desktop() {
     if (this._s.layout === "desktop") return true;
@@ -105,23 +143,45 @@ class FbhBalancePanel extends HTMLElement {
 
   async _call(type, extra = {}) {
     if (!this._hass) return;
+    const poll = type === "state";
+    // eine Anfrage ist unterwegs: keine zweite Abfrage daneben (nach 60 s gilt sie als verloren)
+    if (poll && this._open > 0 && Date.now() - this._openT < 60000) return;
+    const id = ++this._req;
+    const gen = this._gen;
+    this._open += 1;
+    this._openT = Date.now();
+    let data = null;
+    let err = null;
     try {
-      this._s.data = await this._hass.callWS({ type: `${DOMAIN}/${type}`, ...extra });
-      this._s.error = "";
-      this._s.offline = false;
-      this._lastOk = Date.now();
+      data = await this._hass.callWS({ type: `${DOMAIN}/${type}`, ...extra });
     } catch (e) {
-      if (type === "state") {
+      err = e || true;
+    }
+    if (gen !== this._gen) return;          // Panel wurde inzwischen geschlossen oder neu geöffnet
+    this._open = Math.max(0, this._open - 1);
+    if (err) {
+      if (poll) {
         // nur Abfragen: kurze Aussetzer still, Hinweis erst nach über 2 min ohne Daten
         this._s.offline = this._lastOk ? Date.now() - this._lastOk > 120000 : false;
       } else {
-        this._s.error = this._errText(e);   // echte Aktion: Grund lesbar zeigen
+        this._s.error = this._errText(err); // echte Aktion: Grund lesbar zeigen
+      }
+    } else {
+      this._lastOk = Date.now();
+      this._s.offline = false;
+      if (!poll) this._s.error = "";
+      // eine verspätete Antwort überschreibt nichts Neueres: es zählt die zuletzt gestartete Anfrage
+      if (id > this._applied) {
+        this._applied = id;
+        this._s.data = data;
+        if (poll) this._s.error = "";
       }
     }
+    if (poll && this._editing) return;      // Eingabe offen: Anzeige erst nach dem Speichern oder Verwerfen
     this._render();
   }
 
-  _load() { if (!this._s.note && !Object.keys(this._s.win).length) this._call("state"); }
+  _load() { if (!document.hidden && !this._editing) this._call("state"); }
 
   async _download() {
     try {
@@ -179,6 +239,7 @@ class FbhBalancePanel extends HTMLElement {
   // springen nur ein, wenn er fehlt), alle Ventile
   _units() {
     const d = this._s.data;
+    if (this._unitsOf === d) return this._unitsList;    // je Datenstand einmal gruppieren
     const seen = new Set();
     const out = [];
     for (const r of d.rooms) {
@@ -196,6 +257,8 @@ class FbhBalancePanel extends HTMLElement {
         airing: parts.some((x) => x.airing), windows: r.windows,
         limit: parts.every((x) => x.limit === parts[0].limit) ? parts[0].limit : null });
     }
+    this._unitsOf = d;
+    this._unitsList = out;
     return out;
   }
 
@@ -223,6 +286,7 @@ class FbhBalancePanel extends HTMLElement {
   _icons(r) {
     const learn = r.valves.some((id) => this._valve(id).learn);
     return `${r.window ? `<span class="ico amb" title="Fenster offen">${svg(I.window)}</span>` : ""}
+      ${r.window_state === "unknown" ? `<span class="ico unk" title="Fensterkontakt meldet nichts">${svg(I.window)}</span>` : ""}
       ${r.airing ? `<button class="ico amb" data-a="air-ask" data-v="${r.slug}" data-n="${esc(r.name)}" title="Lüften — tippen zum Beenden">${svg(r.window ? I.window : I.air)}</button>` : ""}
       ${learn || (r.wait && r.wait.kind === "probe") ? `<span class="ico on" title="Lernt">${svg(I.learn)}</span>` : ""}
       ${r.limit === "cold" ? `<span class="ico cold" title="Ventile voll offen, Raum zu kalt">${svg(I.max)}</span>` : ""}
@@ -283,7 +347,7 @@ class FbhBalancePanel extends HTMLElement {
     const w = r.wait;
     if (!w) return "";
     const label = { probe: "Tastschritt", learn: "Lernlauf", hold: "Pause", air: "Lüften", heat: "Kein Heizbetrieb" }[w.kind] || "";
-    const until = w.until ? " bis " + new Date(w.until).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" }) : "";
+    const until = w.until ? " bis " + fmtClock.format(new Date(w.until)) : "";
     return `<div class="setrow" style="min-height:32px"><span class="sub" style="display:flex;gap:6px;align-items:center">${svg(I.clock)} ${label}${until}</span></div>`;
   }
 
@@ -338,7 +402,8 @@ class FbhBalancePanel extends HTMLElement {
         <div class="setrow"><span class="sub">Automatik</span>
           <button class="sw${a.on ? " on" : ""}" data-a="auto" data-v="${r.slug}" data-on="${a.on ? 0 : 1}" role="switch" aria-checked="${a.on ? "true" : "false"}" aria-label="Automatik"></button></div>
         ${this._waitLine(r)}
-        <div class="winrow"><span class="ico${r.window ? " amb" : ""}">${svg(I.window)}</span>
+        ${r.window_state === "unknown" ? `<div class="fine" style="color:var(--amb)">Fensterkontakt meldet nichts. Lüften wird nur am Temperaturabfall erkannt.</div>` : ""}
+        <div class="winrow"><span class="ico${r.window ? " amb" : r.window_state === "unknown" ? " unk" : ""}">${svg(I.window)}</span>
           <input data-a="win" data-v="${r.slug}" value="${esc(s.win[r.slug] ?? (r.windows || []).join(", "))}" placeholder="binary_sensor.…" aria-label="Fensterkontakte ${esc(r.name)}" autocapitalize="off" autocomplete="off" spellcheck="false">
           ${s.win[r.slug] !== undefined ? `<button class="btn" data-a="win-save" data-v="${r.slug}">OK</button>` : ""}</div>
       </div>
@@ -389,7 +454,7 @@ class FbhBalancePanel extends HTMLElement {
     const d = s.data;
     const ranges = [[7, "7 Tage"], [30, "30 Tage"], [90, "90 Tage"], [0, "Alles"]];
     const color = (t) => (["Auffällig", "Lüften", "Heizkurve", "Sicherheit"].includes(t) ? "var(--amb)" : ["Lernlauf", "Automatik", "Kennlinie"].includes(t) ? "var(--acc)" : "var(--ink)");
-    const time = (iso) => new Date(iso).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+    const time = (iso) => fmtStamp.format(new Date(iso));
     return `<h2>Protokoll</h2>
       <div class="card">
         <div class="chips">${ranges.map(([v, l]) => `<button class="chip${s.range === v ? " on" : ""}" data-a="range" data-v="${v}">${l}</button>`).join("")}</div>
@@ -456,9 +521,12 @@ class FbhBalancePanel extends HTMLElement {
       body = `<div class="pad mob">${err}${content}</div>
         <nav class="bottom">${nav.map(([k, l]) => `<button class="${v === k || (v === "room" && k === "home") ? "on" : ""}" data-a="view" data-v="${k}">${navIcon(k)}${l}</button>`).join("")}</nav>`;
     }
+    const html = `${header}<div class="scroll">${body}</div>${dialog}`;
+    if (html === this._html) return;        // gleiche Anzeige: Seitenelemente, Scrollposition und Animationen bleiben
     const scrollY = root.querySelector(".scroll")?.scrollTop || 0;
     const focus = root.activeElement && root.activeElement.dataset && root.activeElement.dataset.a === "note";
-    root.innerHTML = `<style>${CSS}</style><div class="wrap">${header}<div class="scroll">${body}</div>${dialog}</div>`;
+    this._html = html;
+    this._wrap.innerHTML = html;
     const sc = root.querySelector(".scroll");
     if (sc) sc.scrollTop = scrollY;
     const mb = root.querySelector("ha-menu-button");
@@ -580,6 +648,7 @@ nav.tabs button.on{background:var(--card);color:var(--ink);font-weight:600;box-s
 .ico.on{background:var(--acc);color:#fff}
 .ico.amb{background:var(--amb);color:#fff}
 .ico.cold{background:var(--cold);color:#fff}
+.ico.unk{background:transparent;color:var(--amb);border:1.5px dashed var(--amb);box-sizing:border-box}
 button.ico{border:0;padding:0;cursor:pointer}
 .err.off{background:var(--chip);color:var(--mut)}
 .scrim{position:fixed;inset:0;background:rgba(0,0,0,.4);display:flex;align-items:center;justify-content:center;padding:24px;z-index:50}
