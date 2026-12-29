@@ -358,6 +358,76 @@ Grundlage ist die Entitäten-Liste aus Home Assistant vom 27.12.2026.
   Gesamtdurchfluss liest sich dadurch etwa 6 Punkte niedriger (27.12.: 59 → 53 %).
 - **Kennzahlen können die Automatik nicht mehr anhalten.** Tageszeile und Verdichter-Statistik laufen abgesichert.
 
+## Lernen mit Beweis, Bilanz, ehrlichere Heizkurven-Bewertung (0.7.0)
+
+Grundlage sind alle Protokolle vom 6. bis 28.12.2026. Ziel: Die App entscheidet aus gelernten Werten, aber nur aus
+solchen, die sich an neuen Daten bewährt haben.
+
+**Was die Daten gezeigt haben**
+
+- Das Raummodell (Temperaturänderung je Stunde) war nach drei Wochen in keinem Raum brauchbar: Güte 0,03 bis 0,19,
+  nötig 0,25. Die Fühler lösen 0,1 K auf, die Änderung je Stunde ist meist 0 oder 0,1 K. Die Automatik regelte
+  deshalb überall mit festen Zahlen.
+- Kennlinien aus dem Rücklauf wurden ohne Prüfung übernommen: 37 neue in sieben Tagen. Geprüft an der Wärmeleistung
+  der Wärmepumpe erklären sie nichts (Güte 0,26, genauso viel wie ganz ohne Ventile). Eine gemeinsame gerade
+  Kennlinie von 0 bis 70 % erklärt 55 %, auf Stunden, die sie beim Rechnen nicht gesehen hat.
+- Die Regelung machte viele kleine Schritte. Was ein Schritt im Raum bewirkt hat, hat sie nie nachgesehen.
+
+**Neu: der Lernkern (`learn.py`, `learn_ha.py`)**
+
+Jeder gelernte Wert sagt vorher, was passiert, und wird danach mit dem verglichen, was ohne ihn angenommen worden
+wäre. Erst nach 20 Prüfungen über mindestens drei Tage und mit mindestens 10 % weniger Fehler entscheidet er mit.
+Wird er auf den letzten 20 Prüfungen schlechter, fällt er zurück. Beides steht mit Zeit im Protokoll (Art
+„Lernen“), der Stand unter „Mehr“.
+
+- **Raumantwort.** Jeder Stellschritt wird drei Stunden später geprüft: Wie weit liegt der Raum neben dem, was sein
+  Trend vorher erwarten ließ? Daraus lernt die App je Raum, wie viel Kelvin zehn Punkte Öffnung bringen und nach wie
+  vielen Stunden (3, 6, 9 oder 12) ein Schritt ganz im Raum ist. Überlappende Schritte werden mitgerechnet, Lüften
+  und Warmwasser zählen nicht. Hat sich die Antwort bewährt, bestimmt sie die Schrittgröße (zwischen halb und
+  doppelt so groß wie die feste Zahl) und den Abstand zwischen zwei Drosselschritten (2 bis 4 Stunden). Öffnen bei
+  zu kaltem Raum wartet nie länger als bisher. Probelauf auf den vorhandenen Daten: Das Wohnzimmer hätte am 26.12.
+  bestanden (0,53 K je 10 Punkte, 9 Stunden, 21 % genauer als der Trend allein), die anderen Räume noch nicht.
+  Jede Prüfung steht in der Protokoll-Datei (Art „Prüfung“), nicht im Protokoll der App.
+- **Kennlinie aus der Wärmemenge.** Einmal am Tag rechnet die App, welche Kennlinie die Wärmeleistung auf
+  ausgelassenen Zeitblöcken am besten erklärt (54 Formen, für alle Ventile gleich). Braucht 150 Heizstunden ohne
+  Warmwasser über sieben Tage, die Stundenwerte dafür gibt es erst ab dieser Version. Ist die beste Kennlinie um
+  0,03 Güte besser als die bisherigen, gilt sie für alle Ventile mit Stellantrieb. Liegen mehrere Formen gleichauf,
+  gewinnt die einfachste. Grundstellungen und Haltepunkte werden umgerechnet, durch den Wechsel bewegt sich kein
+  Ventil. Danach ersetzt der Rücklauf die Kennlinie nicht mehr, der Raumversuch („Weiter öffnen“) darf „voll offen“
+  weiter nach oben schieben. Der geschätzte Gesamtdurchfluss liest sich nach dem Wechsel niedriger, die eingestellte
+  Grenze bleibt: im Zweifel wird dann weniger gedrosselt.
+- **Faktor je Raum** und **Haltepunkt nach Wetter** (mit Sonne) werden gelernt und geprüft, entscheiden in dieser
+  Version aber noch nichts. Auf den vorhandenen Daten sind beide nicht besser als das Einfache: der Faktor je Raum
+  erklärt neue Stunden schlechter (0,48 statt 0,55), der Haltepunkt trifft nicht genauer als der Mittelwert.
+
+**Neu: Reiter „Bilanz“**
+
+- „Aus Strom wird Wärme“: Strom der Heizung, Arbeitszahl, Wärme (Heizen und Warmwasser) und was die Wärmepumpe
+  aus der Luft holt.
+- „Woher kommt der Strom“: Anteil vom Dach (PV direkt oder aus dem Akku) und aus dem Netz, als Ring und als Verlauf.
+- Umschalter 1d (heute bis jetzt, je Stunde), 7d und 30d (je Tag).
+- Die App sammelt die Stundenwerte selbst und hebt 35 Tage auf. Strom aus `sensor.heizung_gesamtverbrauch`, Wärme aus
+  dem Tageszähler der Weishaupt, Netzanteil je Messpunkt aus `sensor.import_power` / `sensor.load_power`. Fehlt der
+  Netzanteil länger als 15 Minuten, zählt der Strom als Netz. Der Reiter füllt sich ab der Installation.
+
+**Heizkurven-Bewertung**
+
+- Am 28.12. riet die App „Vorlauf 3,0 K senken“, weil das Wohnzimmer nach einem Sonnentag 24 Stunden gedrosselt war.
+  Gehalten hat der Raum davor und danach nur voll offen. Jetzt zählt, was ein Raum laut gelernter Grundstellung
+  braucht, nicht nur das Mittel des letzten Tages.
+- War in vier der letzten sechs Stunden ein Raum zu kalt, obwohl seine Ventile (fast) voll offen waren, wird nie
+  „senken“ geraten.
+- Je Empfehlung höchstens 1 K, in beide Richtungen.
+
+**Protokoll**
+
+Neue Spalten am Ende: `netz_bezug`, `haus_leistung`, `netz_einspeisung`, `strom_zaehler`, `netzanteil`,
+`bilanz_strom_heute`, `bilanz_netz_heute`, `bilanz_waerme_heute`, je Raum Öffnung, gelernte Antwort, Antwortzeit,
+Prüfungen und Fehler mit und ohne Lerner, dazu der Stand der Kennlinie aus der Wärmemenge (`wm_…`). Stundenwerte
+bleiben 20 statt 10 Tage im Speicher.
+
+**Nichts davon kann die Automatik anhalten:** Bilanz und Lernkern laufen abgesichert neben ihr her.
+
 ## Installation (HACS)
 
 1. HACS → ⋮ → **Benutzerdefinierte Repositories** → URL dieses Repos, Typ **Integration** → Hinzufügen.

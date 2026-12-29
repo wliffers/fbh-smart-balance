@@ -77,6 +77,8 @@ from .const import (
     DOMAIN,
     EVAL_DAY_HOURS,
     EVAL_DAY_MIN_HOURS,
+    EVAL_RECENT_COLD,
+    EVAL_RECENT_H,
     EVAL_SOLL_JUMP_K,
     EVAL_SOLL_SETTLE_H,
     WINDOW_UNKNOWN_MIN,
@@ -148,6 +150,7 @@ from .const import (
     ZONE_OF,
     ZONES,
 )
+from .bilanz import BILANZ_COLS, BILANZ_EXPORT, BILANZ_IMPORT, BILANZ_LOAD, BILANZ_STROM, BilanzMixin
 from .control import (
     DEFAULT_CURVE,
     LIMITS,
@@ -190,6 +193,7 @@ from .model import (
     step_closer_keep_flow,
     step_open,
 )
+from .learn_ha import ENT_HEAT_W, ENT_WEICHE, LearnMixin
 from .safety import flow_block, share
 
 _LOGGER = logging.getLogger(__name__)
@@ -235,7 +239,7 @@ def _deg(value: Any) -> str:
     return _de(value, 1 if abs(value * 10 - round(value * 10)) < 1e-6 else 2)
 
 
-class Manager:
+class Manager(BilanzMixin, LearnMixin):
     """Holds the persistent state and implements the logic."""
 
     def __init__(self, hass: HomeAssistant, cfg: dict[str, Any]) -> None:
@@ -727,6 +731,9 @@ class Manager:
         """Active curve. A proven "not yet full at x %" (0.6.12) holds against every newly fitted curve for a while."""
         entry = self.data["vcurve"].get(str(v)) or {}
         c = with_floor(Curve.from_dict(entry.get("active")))    # 0.6.14: auch was schon im Speicher steht
+        common = self._lk_heat_curve() if self.is_knx(v) else None
+        if common is not None:
+            c = common      # 0.7.0: an der Wärmemenge bewährt, gilt für alle Ventile mit Stellantrieb
         low = entry.get("p1_min")
         if low and float(low["p"]) > c.p1:
             t = dt_util.parse_datetime(low.get("t") or "")
@@ -766,7 +773,7 @@ class Manager:
                 st["u"] = None      # die Wirkung wird neu aus den Stellwerten gelesen
                 self._floor_convert(unit, st, before)
 
-    def _floor_convert(self, unit: str, st: dict[str, Any], before: dict[int, Curve]) -> None:
+    def _floor_convert(self, unit: str, st: dict[str, Any], before: dict[int, Curve], force: bool = False) -> None:
         """Gelerntes (Grundstellung, Haltepunkte) meint Stellwerte. Die Zahl dazu wird auf die neue Kennlinie umgerechnet.
 
         Ohne das hätte Theas Grundstellung von 75 % nach dem Update 28 % statt 21 % bedeutet, in einem Raum, der schon
@@ -774,7 +781,7 @@ class Manager:
         """
         try:
             valves = [v for v in self.unit_valves(unit) if self.is_knx(v)]
-            if not valves or all(before[v].p1 >= FULL_MIN_PCT for v in valves):
+            if not valves or (not force and all(before[v].p1 >= FULL_MIN_PCT for v in valves)):
                 return
             old = {v: before[v] for v in valves}
             new = {v: self.vcurve(v) for v in valves}
@@ -950,6 +957,8 @@ class Manager:
         head += [name for name, _, _ in EXTRA_SENSORS_5]
         head += [name for name, _ in EXTRA_STATES_2]
         head += ["verdichter", "verdichter_starts_heute", "verdichter_laufzeit_heute"]
+        # ab 0.7.0: Netz und Haus, Bilanz, Stand der Lerner
+        head += ["netz_bezug", "haus_leistung", "netz_einspeisung", "strom_zaehler"] + BILANZ_COLS + self._lk_head()
         return head
 
     def _snapshot_cols(self) -> list[str]:
@@ -1039,6 +1048,13 @@ class Manager:
         row += ["" if comp.get("on") is None else ("1" if comp["on"] else "0"),
                 "" if comp.get("on") is None else str(int(comp.get("starts") or 0)),
                 "" if comp.get("on") is None else f"{(comp.get('run_s') or 0.0) / 60:.0f}"]
+        row += [_de(self._num(BILANZ_IMPORT), 0), _de(self._num(BILANZ_LOAD), 0), _de(self._num(BILANZ_EXPORT), 0),
+                _de(self._num(BILANZ_STROM), 3)]
+        try:
+            row += self._bilanz_cols() + self._lk_cols()
+        except Exception:  # noqa: BLE001 - das Protokoll schreibt weiter, auch wenn ein Lerner klemmt
+            _LOGGER.exception("Protokollspalten Bilanz/Lernkern")
+            row += [""] * (len(BILANZ_COLS) + len(self._lk_head()))
         return row
 
     def log(self, typ: str, slug: str | None, text: str, valve: int | None = None,
@@ -1049,7 +1065,7 @@ class Manager:
         now = dt_util.utcnow()
         text = " ".join(str(text).split())
         room_name = self.unit_name(slug) if slug else ""
-        if typ != "Messung":
+        if typ not in ("Messung", "Prüfung"):       # 0.7.0: jede geprüfte Vorhersage steht in der Datei, nicht in der App
             entry = {"t": now.isoformat(), "typ": typ, "raum": room_name, "text": text}
             log = self.data.setdefault("log", [])
             log.append(entry)
@@ -2056,8 +2072,8 @@ class Manager:
             return
         for v in VALVES:
             old = self.vcurve(v)
-            if not self.is_knx(v) or old.src == "Raum":
-                continue
+            if not self.is_knx(v) or old.src in ("Raum", "Wärmemenge"):
+                continue        # 0.7.0: gilt die Kennlinie aus der Wärmemenge, ersetzt sie der Rücklauf nicht mehr
             steps = self.passive_steps(v)
             if len(steps) < PASSIVE_LEVELS:
                 continue                    # eine Kennlinie aus dem Lernlauf bleibt, bis der Betrieb selbst genug weiß
@@ -2784,7 +2800,9 @@ class Manager:
         self._probe_tick(now)
         self._hist_add(now, heating, vl)
         for name, job in (("Tageszeile", lambda: self._day_tick(now, heating, vl)),
-                          ("Verdichter-Statistik", lambda: self._comp_tick(now))):
+                          ("Verdichter-Statistik", lambda: self._comp_tick(now)),
+                          ("Bilanz", lambda: self._bilanz_tick(now)),
+                          ("Lernkern", lambda: self._lk_tick(now, heating))):
             try:
                 job()
             except Exception:  # noqa: BLE001 - Kennzahlen dürfen die Automatik nie anhalten (0.6.13: KeyError 'vln')
@@ -2840,6 +2858,20 @@ class Manager:
         cur.setdefault("p", {})
         cur.setdefault("f", {})
         cur.setdefault("S", {})
+        # 0.7.0: Wärmeleistung, Weiche und die Wirkung je Ventil nach der gerade geltenden Kennlinie. Daran prüft der
+        # Lernkern, welche Kennlinie die Wärme der Wärmepumpe auf neuen Stunden am besten erklärt.
+        for key, val in (("Q", self._num(ENT_HEAT_W)), ("w", self._num(ENT_WEICHE))):
+            if val is not None:
+                c = cur.setdefault(key, [0.0, 0])
+                c[0] += val
+                c[1] += 1
+        uv = cur.setdefault("uv", {})
+        for v in VALVES:
+            if v in self.excluded() or not self.is_knx(v) or self.pct(v) is None:
+                continue
+            c = uv.setdefault(str(v), [0.0, 0])
+            c[0] += self.vcurve(v).u(self.pct(v))
+            c[1] += 1
         for slug, soll in self.data["soll"].items():
             if soll is not None:            # 0.6.13: Wunschtemperatur der Stunde, für den Rückblick der Heizkurve
                 c = cur["S"].setdefault(slug, [0.0, 0])
@@ -2892,12 +2924,22 @@ class Manager:
             "f": {k: round(v[0] / v[1], 3) for k, v in (cur.get("f") or {}).items() if v[1] >= 6},
             "S": {k: round(v[0] / v[1], 2) for k, v in (cur.get("S") or {}).items() if v[1]},
         }
+        for key, digits in (("Q", 0), ("w", 2)):
+            c = cur.get(key)
+            if c and c[1] >= 6:
+                row[key] = round(c[0] / c[1], digits)
+        if cur.get("uv"):
+            row["uv"] = {k: round(v[0] / v[1], 3) for k, v in cur["uv"].items() if v[1] >= 6}
         hist = self.data["hist"]
         hist.append(row)
         del hist[: max(0, len(hist) - HIST_KEEP_HOURS)]
         self._fit_models()
         now = now or dt_util.utcnow()
         self._eval_curve(now)
+        try:
+            self._lk_hour(now)
+        except Exception:  # noqa: BLE001 - ein Lerner darf die Automatik nie anhalten
+            _LOGGER.exception("Lernkern (Stunde)")
         last = dt_util.parse_datetime(self.data.get("curve_check_t") or "")
         if last is None or now - last >= timedelta(hours=CURVE_CHECK_H):
             self.data["curve_check_t"] = now.isoformat()
@@ -2940,6 +2982,7 @@ class Manager:
         outs = [h["out"] for h in heat if h.get("out") is not None]
         by_t = {h["t"]: h for h in hours}
         days = []
+        recent: list[str] = []
         for unit in self.units():
             rooms = self.unit_rooms(unit)
             solls = [self.data["soll"].get(r) for r in rooms]
@@ -2972,10 +3015,18 @@ class Manager:
             pcts = [p for p in pcts if all(str(v) in p for v in valves)]
             low = [p for p in pcts if all(p[str(v)] <= self.min_pct(v) + 0.5 for v in valves)]
             at_min = bool(pcts) and len(low) >= 0.5 * len(pcts)
+            base = (self.data["auto"].get(unit) or {}).get("base")
             days.append(UnitDay(unit, self.unit_name(unit), mean(p[0] - p[2] for p in pts), mean(p[1] for p in pts),
-                                t, len(pts), at_min))
+                                t, len(pts), at_min, None if base is None else float(base)))
+            # 0.7.0: war der Raum in den letzten Stunden bei offenen Ventilen zu kalt, wird nie "senken" geraten
+            # "Zu kalt" heißt hier: in den meisten der letzten Stunden, nicht eine Stunde nach dem Lüften (28.12.: Thea).
+            # "Offen" heißt: die Ventile haben in dieser Zeit (fast) voll aufgemacht (28.12.: Bad ELW bis 94 %).
+            late = pts[-EVAL_RECENT_H:]
+            n_cold = sum(1 for p in late if p[0] - p[2] < -float(self.settings["tolerance"]))
+            if len(late) >= EVAL_RECENT_H and n_cold >= EVAL_RECENT_COLD and max(p[1] for p in late) >= 0.9:
+                recent.append(self.unit_name(unit))
         res = heating_verdict(days, mean(vls) if vls else None, mean(outs) if outs else None,
-                              float(self.settings["tolerance"]))
+                              float(self.settings["tolerance"]), recent)
         old = self.data.get("curve_eval") or {}
         self.data["curve_eval"] = {"t": now.isoformat(), "verdict": res.verdict, "leit": res.leit, "dvl": res.dvl,
                                    "text": res.text, "units": res.units}
@@ -3638,15 +3689,24 @@ class Manager:
             towards = trend is not None and (soll - ist) * trend > 0 and abs(trend) >= TREND_TURN_K
             far = bool(self.data.get("preset_060")) and abs(dev) > FAST_DEV_K and not towards
             gain = FAST_STEP_FACTOR if far else 1.0
+            # 0.7.0: hat sich die gelernte Raumantwort an neuen Schritten bewährt, bestimmt sie die Schrittgröße
+            learned = None
+            try:
+                learned = self._lk_gain(unit, plan, u_now)
+            except Exception:  # noqa: BLE001 - dann gilt die feste Schrittweite
+                _LOGGER.exception("Lernkern (Schrittgröße)")
+            if learned is not None:
+                gain *= learned[0]
             # deutlich daneben: auch weiter von der Grundstellung weg, sonst bleibt ein kalter Raum halb offen hängen.
             # Zu kalt gibt es keine Grenze nach oben: Unterschwingen ist schlimmer als Überschwingen.
             corr = 1.0 if dev < -tol else (min(1.0, lim["corr"] * 2) if far else lim["corr"])
             new_u, e = fallback(soll, ist, trend, u_now, base, lim["max_du"] * gain, corr, gain,
                                 act_band=FALLBACK_MIN_K if far else tol, look_h=OVERSHOOT_LOOK_H)
             pred = keep = soll + e
-            mode, gap = "Trend", TREND_OTHER_DIR_MIN
+            mode, gap = ("Gelernt" if learned else "Trend"), TREND_OTHER_DIR_MIN
             reason = (f"Raum {_de(ist, 2)} °C{where}, Soll {_de(soll)} °C, Trend "
-                      f"{'–' if trend is None else f'{trend:+.2f}'.replace('.', ',')} K/h (noch kein Raummodell)")
+                      f"{'–' if trend is None else f'{trend:+.2f}'.replace('.', ',')} K/h "
+                      f"({learned[1] if learned else 'Raumantwort wird noch gelernt'})")
         if force and not catch and abs(new_u - u_now) < 1e-9 and abs(dev) > tol:
             # Wächter: der Regler will nichts ändern, der Raum liegt aber seit Stunden daneben
             new_u = min(1.0, max(0.0, u_now + (lim["max_du"] if dev < 0 else -lim["max_du"])))
@@ -3735,6 +3795,8 @@ class Manager:
                 need = FAST_STEP_MIN        # deutlich daneben und nicht auf dem Weg: nicht drei Stunden warten
                 if direction < 0:
                     need = max(need, THROTTLE_GAP_MIN)
+            if direction < 0:
+                need = max(need, self._lk_gap(unit, 0))     # 0.7.0: gelernte Antwortzeit, nur beim Drosseln
             if cold_open:
                 need = min(need, COLD_STEP_MIN)     # zu kalt: Öffnen wird nicht ausgebremst
             if mins_since is not None and mins_since < need:
@@ -3857,6 +3919,15 @@ class Manager:
                 "auto": out, "model": self.data["models"].get(unit), "trend": self._unit_trend(unit),
                 "flow": None if self.unit_flow(unit) is None else round(self.unit_flow(unit), 3)}
 
+    @staticmethod
+    def _view_safe(fn: Any) -> Any:
+        """A view for the panel must never break the whole snapshot."""
+        try:
+            return fn()
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Ansicht %s", getattr(fn, "__name__", "?"))
+            return None
+
     def snapshot(self) -> dict[str, Any]:
         now = dt_util.utcnow()
         ex = self.excluded()
@@ -3958,6 +4029,8 @@ class Manager:
             "hist_hours": len(self.data["hist"]),
             "curve_eval": self.data.get("curve_eval") or {}, "forecast": self.data.get("forecast") or None,
             "comp": self._comp_view(),
+            "bilanz": self._view_safe(self.bilanz_view),
+            "learn": self._view_safe(self.learn_view),
             "leitraum": self.settings.get("leitraum") or "",
             "units": [{"key": u, "name": self.unit_name(u)} for u in self.units()],
             "safety": {"total": round(self.total_share() * 100, 1),

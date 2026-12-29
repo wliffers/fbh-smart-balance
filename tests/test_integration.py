@@ -688,7 +688,7 @@ async def test_old_protocol_file_gets_the_new_header(hass: HomeAssistant, cfgdir
     await hass.async_block_till_done()
     lines = (folder / "protokoll.csv").read_text(encoding="utf-8").splitlines()
     head = lines[0].split(";")
-    assert head[: len(old_head)] == old_head and head[-1] == "verdichter_laufzeit_heute" and "durchfluss_bestaetigt" in head and "heizstab" in head and "bad_elw_grund" in head and "weiche" in head and "V16_schritt" in head and "V16_mindest" in head and "V16_richtung" in head and "V16_lernstufe" in head and "wp_waermeleistung" in head
+    assert head[: len(old_head)] == old_head and head[-1] == "wm_stunden" and "verdichter_laufzeit_heute" in head and "durchfluss_bestaetigt" in head and "heizstab" in head and "bad_elw_grund" in head and "weiche" in head and "V16_schritt" in head and "V16_mindest" in head and "V16_richtung" in head and "V16_lernstufe" in head and "wp_waermeleistung" in head
     assert lines[1] == ";".join(old_row)                               # alte Zeile unverändert
     assert all(len(ln.split(";")) == len(head) for ln in lines[2:])
     body = (await mgr.async_export(None)).decode("utf-8")
@@ -1301,7 +1301,7 @@ async def test_update_to_060_sets_everything_up(hass: HomeAssistant, cfgdir, has
     snap = mgr.snapshot()
     assert all(r["status"] == "auto" for r in snap["rooms"]) and all(v["knx"] for v in snap["valves"])
     head, data = rows(cfgdir)
-    assert head[-1] == "verdichter_laufzeit_heute" and "durchfluss_bestaetigt" in head and "heizstab" in head and "bad_elw_grund" in head and "weiche" in head and "V16_schritt" in head and data[-1]["wohnzimmer_elw_fenster"] in ("0", "")
+    assert head[-1] == "wm_stunden" and "verdichter_laufzeit_heute" in head and "durchfluss_bestaetigt" in head and "heizstab" in head and "bad_elw_grund" in head and "weiche" in head and "V16_schritt" in head and data[-1]["wohnzimmer_elw_fenster"] in ("0", "")
     assert data[-1]["V4_anteil"] == "1,00" and data[-1]["V2_anteil"] == "0,29"
 
 
@@ -1515,7 +1515,7 @@ async def test_062_short_airing_forecast_step_and_zone_trim(hass: HomeAssistant,
     fc = mgr.data["forecast"]
     assert fc["6"] == 3.5 and fc["24"] == -1.0 and fc["min24"] == -1.0
     head, data = rows(cfgdir)
-    assert head[-1] == "verdichter_laufzeit_heute" and "durchfluss_bestaetigt" in head and "heizstab" in head and "bad_elw_grund" in head and "weiche" in head and "V16_schritt" in head and data[-1]["prognose_aussen_12h"] == "2,0" and data[-1]["pv_prognose_morgen"] == "5,4"
+    assert head[-1] == "wm_stunden" and "verdichter_laufzeit_heute" in head and "durchfluss_bestaetigt" in head and "heizstab" in head and "bad_elw_grund" in head and "weiche" in head and "V16_schritt" in head and data[-1]["prognose_aussen_12h"] == "2,0" and data[-1]["pv_prognose_morgen"] == "5,4"
     # letzter Schritt je Ventil
     step = mgr.data["step"]["11"]
     assert step["d"] > 0 and data[-1]["V11_schritt"] == f"+{step['d']}"
@@ -2763,3 +2763,364 @@ async def test_0614_fits_cannot_claim_full_below_50(hass: HomeAssistant, cfgdir)
     slope = [(20, 24.0, 10.0), (30, 25.0, 9.0), (40, 26.0, 8.0), (50, 27.0, 7.0), (60, 27.6, 6.4), (70, 27.6, 6.4)]
     curve, why, _ = curve_from_points([{"pct": p, "rl": rl, "sp": sp, "ist": 21.0} for p, rl, sp in slope], Curve())
     assert curve is not None and curve.p1 >= FULL_MIN_PCT, why           # eine echte Steigung wird weiter gelernt
+
+
+# ---------------------------------------------------------------- 0.7.0: Bilanz, Lernkern, Heizkurven-Bewertung
+
+from custom_components.fbh_smart_balance import learn as lk_core  # noqa: E402
+from custom_components.fbh_smart_balance.bilanz import (  # noqa: E402
+    BILANZ_COLS, BILANZ_IMPORT, BILANZ_LOAD, BILANZ_STROM, BILANZ_STROM_TAG, BILANZ_WAERME_TAG)
+from custom_components.fbh_smart_balance.learn_ha import ENT_HEAT_W, ENT_WEICHE, LK_KEY  # noqa: E402
+from custom_components.fbh_smart_balance.control import Curve as Curve07  # noqa: E402
+
+
+def _energy(hass, strom=None, waerme=None, imp=None, load=None):
+    for entity, val in ((BILANZ_STROM, strom), (BILANZ_WAERME_TAG, waerme), (BILANZ_IMPORT, imp), (BILANZ_LOAD, load)):
+        if val is not None:
+            hass.states.async_set(entity, str(val))
+
+
+async def test_070_bilanz_collects_power_grid_share_and_heat(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    freezer.move_to("2026-12-29 09:02:00+00:00")
+    _energy(hass, strom=863.0, waerme=40, imp=400, load=1000)
+    mgr, t = await elw_setup(hass, hass_storage, freezer)
+    _energy(hass, strom=863.5, waerme=43)                      # 0,5 kWh Strom bei 40 % Netz, 3 kWh Wärme
+    t = await run(mgr, hass, t, 5, freezer=freezer)
+    _energy(hass, strom=864.0, waerme=45, imp=0, load=1200)    # 0,5 kWh ganz vom Dach (PV oder Akku)
+    t = await run(mgr, hass, t, 5, freezer=freezer)
+    day = mgr.snapshot()["bilanz"]["1d"]
+    assert (day["power"], day["grid"], day["pv"], day["heat"], day["env"]) == (1.0, 0.2, 0.8, 5.0, 4.0), day
+    assert day["az"] == 5.0 and day["pv_share"] == 80 and day["per"] == "je Stunde" and len(day["bars"]) == 24
+    hour = dt_util.as_local(t).hour
+    assert day["bars"][hour] == [0.2, 0.8] and sum(b[0] + b[1] for b in day["bars"]) == 1.0
+    # Zählerfehler und Neustart des Zählers zählen nicht, der tägliche Wärmezähler beginnt neu
+    _energy(hass, strom=1500.0, waerme=2)
+    t = await run(mgr, hass, t, 5, freezer=freezer)
+    day = mgr.bilanz_view()["1d"]
+    assert day["power"] == 1.0 and day["heat"] == 7.0, day
+    _energy(hass, strom=1500.4)
+    hass.states.async_set(BILANZ_IMPORT, "unavailable")       # Netzanteil fehlt: kurz gilt der letzte (0 %) weiter …
+    t = await run(mgr, hass, t, 5, freezer=freezer)
+    assert mgr.bilanz_view()["1d"]["grid"] == 0.2
+    t = await run(mgr, hass, t, 20, freezer=freezer)
+    _energy(hass, strom=1500.8)                                # … nach 15 min ohne Wert zählt alles als Netz
+    t = await run(mgr, hass, t, 5, freezer=freezer)
+    day = mgr.bilanz_view()["1d"]
+    assert day["power"] == 1.8 and day["grid"] == 0.6, day
+    week, month = mgr.bilanz_view()["7d"], mgr.bilanz_view()["30d"]
+    assert len(week["bars"]) == 7 and len(month["bars"]) == 30 and week["days"] == 1 and week["want"] == 7
+    assert week["range"].startswith("seit ") and week["bars"][-1] == [0.6, 1.2] and week["power"] == 1.8
+    assert week["x"][-1] == dt_util.as_local(t).strftime("%d.%m.")
+    head, data = rows(cfgdir)
+    assert all(c in head for c in BILANZ_COLS + ["netz_bezug", "haus_leistung", "strom_zaehler"])
+    last = [r for r in data if r["typ"] == "Messung"][-1]
+    assert last["bilanz_strom_heute"] == "1,80" and last["bilanz_netz_heute"] == "0,60" and last["netzanteil"] == "100"
+    assert last["strom_zaehler"] == "1500,800" and last["haus_leistung"] == "1200"
+    assert all(len(r) == len(head) for r in data)             # keine Zeile mit verschobenen Spalten
+
+
+async def test_070_bilanz_keeps_35_days_and_survives_a_missing_counter(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    freezer.move_to("2026-12-29 09:02:00+00:00")
+    mgr, t = await elw_setup(hass, hass_storage, freezer)
+    b = mgr._bilanz_state()
+    for d in range(1, 60):
+        day = (dt_util.as_local(t) - timedelta(days=d)).strftime("%Y-%m-%d")
+        b["h"][f"{day}T12"] = [20.0, 15.0, 110.0]
+    b["last"].pop("pruned", None)
+    t = await run(mgr, hass, t, 5, freezer=freezer)
+    assert len({k[:10] for k in b["h"]}) <= 36 and min(b["h"]) >= (dt_util.as_local(t) - timedelta(days=35)).strftime("%Y-%m-%d")
+    month = mgr.bilanz_view()["30d"]
+    assert month["days"] == 29 and month["power"] == 580.0 and month["az"] == 5.5 and month["pv_share"] == 25
+    assert "–" in month["range"] and mgr.bilanz_view()["7d"]["days"] == 6
+    # kein durchzählender Zähler: der Tageszähler springt ein, ohne dass die beiden voneinander abgezogen werden
+    hass.states.async_set(BILANZ_STROM_TAG, "12.0")
+    t = await run(mgr, hass, t, 5, freezer=freezer)
+    hass.states.async_set(BILANZ_STROM_TAG, "12.3")
+    t = await run(mgr, hass, t, 5, freezer=freezer)
+    assert mgr.bilanz_view()["1d"]["power"] == 0.3
+    hass.states.async_set(BILANZ_STROM, "900.0")
+    t = await run(mgr, hass, t, 5, freezer=freezer)
+    assert mgr.bilanz_view()["1d"]["power"] == 0.3            # Wechsel der Quelle: kein Sprung um 888 kWh
+
+
+async def test_070_every_step_is_predicted_and_checked(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    """Ein Stellschritt in der ELW: drei Stunden später steht im Protokoll, was der Raum daraus gemacht hat."""
+    mgr, t = await elw_setup(hass, hass_storage, freezer, pcts=(17.0, 17.0, 25.0), ist=21.5)
+    mgr.set_soll(ELW, 21.5)
+    mgr.data["auto"][ELW]["on"] = False                        # hier stellt der Test, nicht die Automatik
+    t = await run(mgr, hass, t, 5, freezer=freezer)
+    mgr.data[LK_KEY]["steps"][ELW] = []                        # was das Einrichten des Tests verstellt hat, zählt nicht
+    mgr._lk_pend.clear()
+    t = await run(mgr, hass, t, 200, freezer=freezer)          # gut drei Stunden ruhig: Trend 0
+
+    def checked():
+        return [r for r in rows(cfgdir)[1] if r["typ"] == "Prüfung"]
+
+    assert not checked() and mgr.data[LK_KEY]["steps"].get(ELW) == []
+    for v in (2, 3, 4):
+        hass.states.async_set(KNX_DEFAULT[v], "50.0")
+        mgr.data["knx_set"][str(v)] = mgr.data["knx_last"][str(v)] = 50.0
+    t = await run(mgr, hass, t, 5, freezer=freezer)
+    steps = mgr.data[LK_KEY]["steps"][ELW]
+    assert len(steps) == 1 and 0.25 < steps[0][1] < 0.35, steps      # 17/17/25 → 50/50/50 nach Auslegungsmenge
+    for k in range(36):
+        set_ist(hass, ELW, round(21.5 + 0.3 * min(1.0, (k + 1) / 36), 2))
+        t = await run(mgr, hass, t, 5, freezer=freezer)
+        if k == 33:
+            assert not checked()                               # noch keine vollen drei Stunden
+    t = await run(mgr, hass, t, 10, freezer=freezer)
+    checks = checked()
+    assert not logs(mgr, "Prüfung")                            # steht in der Datei, füllt aber nicht das Protokoll der App
+    assert len(checks) == 1 and checks[0]["raum"] == "Wohnzimmer ELW" and "liegt +0,2" in checks[0]["text"], checks   # 0,3 K, geglättet
+    assert "lernt noch (1 von 8" in checks[0]["text"]
+    rec = mgr.data[LK_KEY]["resp"][ELW]["rec"]
+    assert len(rec) == 1 and 0.25 < rec[0][1] < 0.33 and abs(rec[0][3] - steps[0][1] * 0.5) < 0.01, rec   # 6 h: halb da
+    # während Warmwasser gestellt: der Schritt sagt nichts über den Raum und wird nicht gelernt
+    hass.states.async_set(DEFAULT_HEATING, "heatpump_operationmode_hotwater")
+    for v in (2, 3, 4):
+        hass.states.async_set(KNX_DEFAULT[v], "30.0")
+        mgr.data["knx_set"][str(v)] = mgr.data["knx_last"][str(v)] = 30.0
+    t = await run(mgr, hass, t, 30, freezer=freezer)
+    hass.states.async_set(DEFAULT_HEATING, HEAT)
+    t = await run(mgr, hass, t, 200, freezer=freezer)
+    assert len(checked()) == 1 and len(mgr.data[LK_KEY]["resp"][ELW]["rec"]) == 1
+    assert len(mgr.data[LK_KEY]["steps"][ELW]) == 2            # als Schritt bleibt er bekannt (für spätere Fenster)
+    head, data = rows(cfgdir)
+    last = [r for r in data if r["typ"] == "Messung"][-1]
+    assert last[f"{ELW}_antwort_n"] == "0" and last[f"{ELW}_antwort_aktiv"] == "0" and last[f"{ELW}_oeffnung"] == "0,300"
+    view = next(r for r in mgr.snapshot()["learn"]["rooms"] if r["unit"] == ELW)
+    assert view["resp"]["records"] == 1 and not view["resp"]["active"] and view["name"] == "Wohnzimmer ELW"
+    assert "schlafzimmer" not in [r["unit"] for r in mgr.snapshot()["learn"]["rooms"]]      # fremdbeheizt lernt nicht
+
+
+def _proven(gain, lag=6):
+    """State of a room response that has passed its test."""
+    st = lk_core.resp_new()
+    st["gain"] = {str(lag): gain}
+    st["score"] = {str(lag): [[i * 6.0, 0.1, 0.3] for i in range(25)]}
+    st["rec"] = [[i * 6.0, 0.1, 0.02, 0.03, 0.03, 0.03] for i in range(25)]
+    assert lk_core.resp_decide(st) == "on"
+    return st
+
+
+async def test_070_proven_response_sets_step_size_and_wait(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    async def first_step(state):
+        hass.data.pop(DOMAIN, None)
+        mgr, t, st = await thea_like_2412(hass, hass_storage, freezer, pct=30.0, full=50.0)
+        return mgr, t, st
+
+    mgr, t, st = await first_step(None)
+    assert mgr._lk_gain("thea", lambda u: mgr._plan([7], u, {}), 0.8) is None and mgr._lk_gap("thea", 0) == 0
+    t = await run(mgr, hass, t, 60, freezer=freezer)
+    plain = mgr.pct(7)
+    auto = [e for e in logs(mgr, "Automatik") if e["text"].startswith("Trend")]
+    assert plain > 30 and auto and "Raumantwort wird noch gelernt" in auto[-1]["text"], st["why"]
+    # dieselbe Lage, aber der Raum hat gezeigt, dass er träge antwortet (2 K je volle Öffnung): größere Schritte
+    for v in (7,):
+        hass.states.async_set(KNX_DEFAULT[v], "30.0")
+        mgr.data["knx_set"][str(v)] = mgr.data["knx_last"][str(v)] = 30.0
+    mgr.data["log"].clear()
+    mgr.data["auto"]["thea"].update({"u": None, "last": None, "chk": None})
+    mgr.data[LK_KEY]["resp"]["thea"] = _proven(2.0, 12)
+    factor, text = mgr._lk_gain("thea", lambda u: mgr._plan([7], u, {}), 0.8)
+    assert mgr._lk_gain("thea", lambda u: mgr._plan([7], u, {}), 0.2) is None      # am Mindest-Stellwert: feste Schrittweite
+    assert 1.0 < factor <= 2.0 and "0,20 K je 10 Punkte nach 12 h" in text
+    assert mgr._lk_gap("thea", 0) == 180                       # zwölf Stunden Antwortzeit: drei Stunden zwischen Drosselschritten
+    t = await run(mgr, hass, t, 60, freezer=freezer)
+    learned = [e for e in logs(mgr, "Automatik") if e["text"].startswith("Gelernt")]
+    assert learned and "gelernte Raumantwort" in learned[-1]["text"] and mgr.pct(7) > plain, (mgr.pct(7), plain, st["why"])
+    # Grenzen: nie mehr als doppelt, nie weniger als halb so große Schritte wie mit der festen Zahl
+    mgr.data[LK_KEY]["resp"]["thea"] = _proven(0.6)
+    assert mgr._lk_gain("thea", lambda u: mgr._plan([7], u, {}), 0.8)[0] == 2.0
+    mgr.data[LK_KEY]["resp"]["thea"] = _proven(9.5)
+    assert mgr._lk_gain("thea", lambda u: mgr._plan([7], u, {}), 0.8)[0] == 0.5 and mgr._lk_gap("thea", 0) == 120
+    mgr.data[LK_KEY]["resp"]["thea"]["active"] = False
+    assert mgr._lk_gain("thea", lambda u: mgr._plan([7], u, {}), 0.8) is None
+
+
+def _heat_hist(mgr, n=220, true=(0.0, 80.0, 1.0)):
+    """Hourly rows in which the heat output follows the valves by a straight curve up to 80 %."""
+    import random
+    rnd = random.Random(7)
+    valves = [v for v in VALVES if mgr.is_knx(v) and VALVES[v]["q"] is not None]
+    hist = []
+    for i in range(n):
+        out = 6 + 4 * rnd.random()
+        w = 35 - 0.7 * (out - 6)
+        p = {v: float(rnd.choice([15, 21, 30, 40, 50, 60, 70])) for v in valves}
+        temps = {r["slug"]: 21.0 + rnd.gauss(0, 0.2) for r in ROOMS}
+        heat = sum(VALVES[v]["q"] * lk_core.shape(p[v], *true) * (w - temps[VALVES[v]["room"]]) for v in valves)
+        hist.append({"t": 480000 + i, "heat": 0.5 if i % 12 == 7 else 1.0, "vl": w + 2, "out": out, "pv": 0.0,
+                     "Q": round(8.0 * heat + 400 + rnd.gauss(0, 120)), "w": round(w, 2), "T": temps, "u": {}, "S": {},
+                     "p": {str(v): p[v] for v in valves}, "f": {},
+                     "uv": {str(v): round(mgr.vcurve(v).u(p[v]), 3) for v in valves}})
+    return hist
+
+
+async def test_070_heat_curve_takes_over_and_no_valve_moves(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    mgr, t = await elw_setup(hass, hass_storage, freezer, pcts=(17.0, 21.0, 25.0), base=0.5, ist=21.5)
+    mgr.set_soll(ELW, 21.5)
+    before = {u: mgr._plan(mgr.unit_valves(u), float(st["base"]), {}) for u, st in mgr.data["auto"].items()
+              if st.get("base") is not None and mgr.unit_knx(u)}
+    assert before and mgr.vcurve(4).src == "Betrieb" and mgr._lk_heat_curve() is None
+    mgr.data["hist"] = _heat_hist(mgr)
+    await mgr._lk_heat_job()
+    act = mgr.data[LK_KEY]["heat"]["active"]
+    res = mgr.data[LK_KEY]["heat"]["res"]
+    # gerade, ab 0 %, und innerhalb der Unschärfe so früh "voll offen" wie vertretbar (wahr sind hier 80 %)
+    assert act and act["g"] == 1.0 and act["p0"] == 0.0 and 60.0 <= act["p1"] <= 80.0, mgr.data[LK_KEY]["heat"]
+    assert res["r2"] >= res["top"] - lk_core.HEAT_TIE and res["r2"] > res["current"] + lk_core.HEAT_MARGIN
+    assert all(mgr.vcurve(v).src == "Wärmemenge" and mgr.vcurve(v).p1 == act["p1"] for v in VALVES if mgr.is_knx(v))
+    entry = [e for e in logs(mgr, "Kennlinie") if "aus der Wärmemenge gilt ab jetzt" in e["text"]]
+    assert len(entry) == 1 and "kein Ventil" in entry[0]["text"] and "Gesamtdurchfluss liest sich jetzt" in entry[0]["text"]
+    assert [e for e in logs(mgr, "Lernen") if "entscheidet ab jetzt" in e["text"]]
+    # Gelerntes meint Stellwerte: jede Grundstellung fährt dieselben Prozente an wie vorher
+    for unit, plan in before.items():
+        now_plan = mgr._plan(mgr.unit_valves(unit), float(mgr.data["auto"][unit]["base"]), {})
+        assert all(abs(now_plan[v] - plan[v]) <= 1.5 for v in plan), (unit, plan, now_plan)
+    sent = dict(mgr.data["knx_set"])
+    t = await run(mgr, hass, t, 30, freezer=freezer)
+    assert mgr.data["knx_set"] == sent                         # Raum am Soll: der Wechsel allein stellt nichts
+    # der Rücklauf ersetzt die Kennlinie nicht mehr, der Raumversuch darf "voll offen" weiter nach oben schieben
+    mgr.data["vcurve"]["4"]["active"] = Curve07(0, 50, 0.3, "Betrieb").as_dict()
+    assert mgr.vcurve(4).src == "Wärmemenge"
+    mgr.data["vcurve"]["4"]["p1_min"] = {"p": 90.0, "t": t.isoformat()}
+    assert mgr.vcurve(4).p1 == 90.0
+    await mgr._lk_heat_job()                                   # nächste Prüfung: gilt schon, kein zweiter Eintrag
+    assert len([e for e in logs(mgr, "Kennlinie") if "aus der Wärmemenge gilt ab jetzt" in e["text"]]) == 1
+    heat = mgr.snapshot()["learn"]["heat"]
+    assert heat["active"] and heat["curve"].startswith("gerade von 0 bis") and heat["r2"] > 0.5 and heat["n"] > 150
+    head, data = rows(cfgdir)
+    t = await run(mgr, hass, t, 5, freezer=freezer)
+    head, data = rows(cfgdir)
+    last = [r for r in data if r["typ"] == "Messung"][-1]
+    assert last["wm_aktiv"] == "1" and last["wm_kennlinie"].startswith("0/") and last["V4_kennlinie"].startswith("0/90/")
+
+
+async def test_070_heat_curve_runs_along_until_it_is_clearly_better(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    mgr, t = await elw_setup(hass, hass_storage, freezer)
+    mgr.data["hist"] = _heat_hist(mgr, n=90)
+    await mgr._lk_heat_job()
+    heat = mgr.snapshot()["learn"]["heat"]
+    assert not heat["active"] and heat["n"] < 150 and "Heizstunden" in heat["why"] and mgr.vcurve(4).src == "Betrieb"
+    assert not logs(mgr, "Lernen")                             # unter 150 Stunden: kein Eintrag, nur der Stand
+    # alte Stunden ohne Wärmeleistung (vor 0.7.0) zählen nicht und stören nicht
+    mgr.data["hist"] = [{k: v for k, v in h.items() if k not in ("Q", "w", "uv")} for h in _heat_hist(mgr, n=300)]
+    await mgr._lk_heat_job()
+    assert mgr.snapshot()["learn"]["heat"]["n"] == 0 and mgr._lk_heat_curve() is None
+
+
+async def test_070_hourly_row_keeps_heat_output_and_effect_per_valve(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    freezer.move_to("2026-12-29 09:02:00+00:00")
+    hass.states.async_set(ENT_HEAT_W, "3100")
+    hass.states.async_set(ENT_WEICHE, "31.5")
+    mgr, t = await elw_setup(hass, hass_storage, freezer)
+    t = await run(mgr, hass, t, 125, freezer=freezer)
+    row = mgr.data["hist"][-1]
+    assert row["Q"] == 3100 and row["w"] == 31.5 and set(row["uv"]) >= {"2", "3", "4", "7"}
+    assert 0.0 < row["uv"]["4"] <= 1.0 and row["uv"]["13"] == round(mgr.vcurve(13).u(mgr.pct(13)), 3)   # V13 stand still
+    hours, q, units = mgr._lk_heat_hours()
+    assert hours and hours[-1]["Q"] == 3100 and hours[-1]["p"][13] == mgr.pct(13) and 15 not in q and 4 in units[ELW]
+    assert hours[-1]["T"][1] is not None and not hours[-1]["ww"]      # V1 rechnet mit der Diele, nicht mit der Zone
+
+
+async def test_070_calm_block_becomes_a_holding_point(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    mgr, t = await elw_setup(hass, hass_storage, freezer, pcts=(17.0, 21.0, 25.0), ist=21.5)
+    mgr.set_soll(ELW, 21.5)
+    mgr.data[LK_KEY]["heat"]["t"] = t.isoformat()             # die Wärmemengen-Prüfung ist hier nicht dran
+
+    def block(start, temp_end=21.5, pct4=25.0):
+        return [{"t": start + k, "heat": 1.0, "vl": 33.0, "w": 31.0, "out": 9.0, "pv": 800.0,
+                 "T": {ELW: 21.5 + (temp_end - 21.5) * k / 5}, "S": {ELW: 21.5}, "u": {},
+                 "p": {"2": 17.0, "3": 21.0, "4": pct4 if k < 3 else 25.0}, "f": {}} for k in range(6)]
+
+    mgr.data["hist"] = block(600000)
+    mgr._lk_hour(t)
+    pts = mgr.data[LK_KEY]["hold"][ELW]["pts"]
+    assert len(pts) == 1 and abs(pts[0][1] - mgr._lk_opening(ELW)) < 0.001 and abs(pts[0][2] - 12.5 / 9.5) < 0.01 and pts[0][3] == 0.8
+    for bad in (block(600006, temp_end=22.0), block(600012, pct4=50.0), block(600018)[:5] + [dict(block(600018)[5], heat=0.4)],
+                block(600025)):                                # Raum wandert, Ventil bewegt, Warmwasser, kein voller Block
+        mgr.data["hist"] = bad
+        mgr._lk_hour(t)
+    assert len(mgr.data[LK_KEY]["hold"][ELW]["pts"]) == 1
+    view = next(r for r in mgr.snapshot()["learn"]["rooms"] if r["unit"] == ELW)["hold"]
+    assert view["points"] == 1 and not view["better"]
+
+
+async def test_070_learners_never_stop_the_automatic(hass: HomeAssistant, cfgdir, hass_storage, freezer):
+    mgr, t = await elw_setup(hass, hass_storage, freezer, ist=20.9)
+
+    def boom(*a, **k):
+        raise RuntimeError("Lerner kaputt")
+
+    mgr._lk_tick = mgr._bilanz_tick = mgr._lk_hour = mgr._lk_gain = mgr._lk_cols = mgr.learn_view = boom
+    t = await run(mgr, hass, t, 130, freezer=freezer)
+    assert max(mgr.pct(v) for v in (2, 3, 4)) > 29, mgr.data["auto"][ELW]["why"]       # der kalte Raum wurde geöffnet
+    snap = mgr.snapshot()
+    assert snap["learn"] is None and snap["bilanz"] is not None and snap["rooms"]
+    head, data = rows(cfgdir)
+    assert all(len(r) == len(head) for r in data) and [r for r in data if r["typ"] == "Messung"][-1]["wm_stunden"] == ""
+
+
+async def test_070_heating_verdict_from_the_learned_base(hass: HomeAssistant, cfgdir):
+    """28.12.: nach einem Sonnentag 24 h gedrosselt, die App riet 'Vorlauf 3,0 K senken'. Gehalten hat das Wohnzimmer
+    davor und danach nur voll offen."""
+    _, mgr = await setup(hass)
+    mgr.settings["tolerance"] = 0.1
+    for slug in ("thea", "kueche", "buero_fia"):
+        mgr.set_soll(slug, 20.0)
+    hist = _eval_rows(20.0, 20.0)
+    for h in hist:
+        h["u"] = {"thea": 0.3, "kueche": 0.4, "buero_fia": 0.3}
+    mgr.data["hist"] = hist
+    mgr._eval_curve(dt_util.utcnow())
+    ev = mgr.snapshot()["curve_eval"]
+    assert ev["verdict"] == "hoch" and 0.5 <= ev["dvl"] <= 1.0 and "1,0 K senken" in ev["text"], ev["text"]   # nie mehr 3 K
+    mgr.data["auto"]["thea"] = {"base": 1.0}                   # gelernt: Thea hält nur voll offen
+    mgr._eval_curve(dt_util.utcnow())
+    ev = mgr.snapshot()["curve_eval"]
+    thea = next(u for u in ev["units"] if u["unit"] == "thea")
+    assert ev["verdict"] == "passt" and ev["leit"] == "thea" and thea["need"] == 1.0 and thea["u"] == 0.3, ev["text"]
+    # in den letzten Stunden bei offenen Ventilen zu kalt: im Tagesmittel wäre Luft, gesenkt wird trotzdem nicht
+    mgr.data["auto"].pop("thea")
+    for h in hist[-6:]:
+        h["u"]["kueche"], h["T"]["kueche"] = 0.95, 19.6
+    mgr._eval_curve(dt_util.utcnow())
+    ev = mgr.snapshot()["curve_eval"]
+    assert ev["verdict"] == "passt" and "nicht senken" in ev["text"] and "Küche" in ev["text"], ev["text"]
+    # eine einzelne kalte Stunde (nach dem Lüften) sperrt nicht
+    for h in hist[-6:-1]:
+        h["T"]["kueche"] = 20.0
+    mgr._eval_curve(dt_util.utcnow())
+    assert mgr.snapshot()["curve_eval"]["verdict"] == "hoch"
+
+
+async def test_070_two_days_of_operation_without_an_error(hass: HomeAssistant, cfgdir, hass_storage, freezer, caplog):
+    """Alles zusammen über zwei Tage: Automatik, Bilanz, Lernkern, Stunden- und Tagesjobs. Kein Fehler im Log."""
+    import logging
+    freezer.move_to("2026-12-29 09:02:00+00:00")
+    _energy(hass, strom=900.0, waerme=40, imp=600, load=900)
+    hass.states.async_set(ENT_HEAT_W, "3000")
+    hass.states.async_set(ENT_WEICHE, "31.0")
+    mgr, t = await elw_setup(hass, hass_storage, freezer, ist=21.0)
+    caplog.clear()
+    strom, warm = 900.0, 40.0
+    for k in range(2 * 24 * 12):
+        strom += 0.07
+        warm = warm + 0.4 if dt_util.as_local(t).hour or dt_util.as_local(t).minute > 5 else 0.0
+        _energy(hass, strom=round(strom, 3), waerme=int(warm), imp=600 if k % 40 < 30 else 0)
+        set_ist(hass, ELW, round(21.5 + 0.6 * ((k % 150) / 150 - 0.5), 2))        # der Raum pendelt um das Soll
+        if k % 144 == 100:
+            hass.states.async_set(DEFAULT_HEATING, "heatpump_operationmode_hotwater")
+        elif k % 144 == 106:
+            hass.states.async_set(DEFAULT_HEATING, HEAT)
+        t = await run(mgr, hass, t, 5, freezer=freezer)
+    bad = [r for r in caplog.records if r.levelno >= logging.ERROR and "fbh" in r.name]
+    assert not bad, [r.getMessage() for r in bad][:3]
+    snap = mgr.snapshot()
+    assert snap["learn"] and snap["bilanz"]["7d"]["days"] == 3 and snap["bilanz"]["7d"]["power"] > 35
+    assert len(mgr.data["hist"]) >= 46 and all("Q" in h and "w" in h for h in mgr.data["hist"][-40:])
+    assert mgr.data[LK_KEY]["steps"][ELW] and mgr.data[LK_KEY]["heat"].get("res", {}).get("n", 0) >= 15
+    head, data = rows(cfgdir)
+    assert all(len(r) == len(head) for r in data)
+    assert len([r for r in data if r["typ"] == "Prüfung"]) >= 1 and not logs(mgr, "Prüfung")

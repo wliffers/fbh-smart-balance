@@ -25,6 +25,7 @@ const I = {
 const NAV = {
   home: '<path d="M3 11l9-7 9 7v9H3z"/>',
   valves: '<path d="M3 7h18M6 7v11M10 7v11M14 7v11M18 7v11"/>',
+  bilanz: '<path d="M5 19c0-8 5-13 14-14 0 9-5 14-13 14"/><path d="M5 19c3-5 6-8 10-10"/>',
   log: '<path d="M5 4h14v16H5zM9 9h6M9 13h6"/>',
   settings: '<circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/>',
 };
@@ -46,13 +47,15 @@ const stepTag = (v, long = false) => {
 const fmtClock = new Intl.DateTimeFormat("de-DE", { hour: "2-digit", minute: "2-digit" });
 const fmtStamp = new Intl.DateTimeFormat("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
 const POLL_MS = 30000;
+// Energie: ab 100 kWh ohne Nachkommastelle, mit Tausenderpunkt
+const kwh = (v) => (v === null || v === undefined ? "–" : v >= 100 ? Math.round(v).toLocaleString("de-DE") : num(v, 1));
 const trendArrow = (t) => (t === null || t === undefined ? "" : t > 0.03 ? "↗" : t < -0.03 ? "↘" : "→");
 
 class FbhBalancePanel extends HTMLElement {
   constructor() {
     super();
     this.attachShadow({ mode: "open" });
-    this._s = { data: null, view: "home", room: null, layout: "auto", range: 7, note: "", error: "", tab: "rooms", win: {} };
+    this._s = { data: null, view: "home", room: null, layout: "auto", range: 7, note: "", error: "", tab: "rooms", win: {}, bmode: "1d" };
     try { this._s.layout = localStorage.getItem("fbh_balance_layout") || "auto"; } catch (e) { /* ignore */ }
     // Gerüst einmal: das Stylesheet wird nicht bei jeder Aktualisierung neu eingelesen, nur der Inhalt wechselt
     this.shadowRoot.innerHTML = `<style>${CSS}</style><div class="wrap"></div>`;
@@ -229,6 +232,7 @@ class FbhBalancePanel extends HTMLElement {
     else if (a === "air-no") { s.confirm = null; this._render(); }
     else if (a === "air-yes") { s.confirm = null; this._call("end_air", { room: v }); }
     else if (a === "range") { s.range = Number(v); this._render(); }
+    else if (a === "bmode") { s.bmode = v; this._render(); }
     else if (a === "export") this._download();
     else if (a === "note-save") { const t = s.note; s.note = ""; if (t.trim()) this._call("note", { text: t }); else this._render(); }
   }
@@ -449,11 +453,85 @@ class FbhBalancePanel extends HTMLElement {
     return `<div class="card"><div class="lbl">Abweichung K</div>${rows}</div>`;
   }
 
+  // Bilanz (0.7.0): aus Strom wird Wärme, und woher der Strom kommt. Zeitraum 1d (heute) / 7d / 30d.
+  _bilanz() {
+    const s = this._s;
+    const all = s.data.bilanz;
+    const seg = `<div class="seg bz-seg" role="group" aria-label="Zeitraum">${["1d", "7d", "30d"].map((k) => `<button class="${s.bmode === k ? "on" : ""}" data-a="bmode" data-v="${k}" aria-pressed="${s.bmode === k ? "true" : "false"}">${k}</button>`).join("")}</div>`;
+    const head = `<div class="bz-head"><h2>Bilanz</h2>${seg}</div>`;
+    const m = all && all[s.bmode];
+    if (!m) return `${head}<div class="card"><div class="sub">Noch keine Werte.</div></div>`;
+    const part = m.days < m.want ? `<div class="fine">${m.days} von ${m.want} Tagen gesammelt</div>` : "";
+    const flow = m.power > 0 && m.heat > 0;
+    const inPct = flow ? clamp((100 * m.power) / m.heat, 2, 100) : 0;
+    const pvPct = m.power > 0 ? clamp((100 * m.pv) / m.power, 0, 100) : 0;
+    const one = `<div class="card">
+        <div class="line"><div class="t">Aus Strom wird Wärme</div><div class="fine">${esc(m.range)}</div></div>${part}
+        ${flow ? `<div class="bz-flow">
+          <div class="lab">Strom</div>
+          <div class="bz-in"><div style="width:${inPct.toFixed(1)}%"><i style="width:${pvPct.toFixed(1)}%;background:var(--sun)"></i><i style="flex:1;background:var(--grid)"></i></div></div>
+          <div class="val">${kwh(m.power)} kWh</div>
+          <div></div>
+          <div class="bz-wedge"><div style="clip-path:polygon(0 0,${inPct.toFixed(1)}% 0,100% 100%,0 100%)"></div><span>× ${m.az === null ? "–" : num(m.az, 1)}</span></div>
+          <div class="fine" style="text-align:right">Arbeitszahl</div>
+          <div class="lab">Wärme</div>
+          <div class="bz-out"></div>
+          <div class="val">${kwh(m.heat)} kWh</div>
+        </div>
+        <div class="bz-note"><b>${kwh(m.env)} kWh</b><span class="fine">holt die Wärmepumpe aus der Luft</span></div>`
+    : `<div class="sub" style="margin-top:8px">${m.power > 0 ? `${kwh(m.power)} kWh Strom, die Wärmemenge fehlt noch.` : "Für diesen Zeitraum ist noch nichts gezählt."}</div>`}
+      </div>`;
+    const C = 2 * Math.PI * 70;
+    const a = (C * pvPct) / 100;
+    const dash = (len) => `${Math.max(0, len - 3).toFixed(1)} ${C.toFixed(1)}`;
+    const top = Math.max(0.01, ...m.bars.map((x) => x[0] + x[1]));
+    const ref = s.bmode === "1d" ? (top > 1.2 ? 1 : 0.5) : top > 24 ? 20 : top > 12 ? 10 : 5;
+    const px = 92 / Math.max(top, ref);
+    const bars = m.bars.map((x) => `<div class="bz-col"><i style="height:${Math.round(x[1] * px)}px;background:var(--sun)"></i><i style="height:${Math.round(x[0] * px)}px;background:var(--grid)"></i></div>`).join("");
+    const two = `<div class="card">
+        <div class="t">Woher kommt der Strom</div>
+        <div class="bz-ring">
+          <div class="r"><svg viewBox="0 0 180 180" width="116" height="116" role="img" aria-label="${m.pv_share === null ? "noch kein Strom gezählt" : `${m.pv_share} Prozent des Heizstroms vom Dach, der Rest aus dem Netz`}">
+            <g transform="rotate(-90 90 90)" fill="none" stroke-width="22">
+              <circle cx="90" cy="90" r="70" stroke="var(--chip)"></circle>
+              ${m.power > 0 ? `<circle cx="90" cy="90" r="70" stroke="var(--sun)" stroke-dasharray="${dash(a)}"></circle>
+              <circle cx="90" cy="90" r="70" stroke="var(--grid)" stroke-dasharray="${dash(C - a)}" stroke-dashoffset="${(-a).toFixed(1)}"></circle>` : ""}
+            </g></svg>
+            <div class="c"><b>${m.pv_share === null ? "–" : `${m.pv_share} %`}</b><span class="fine">vom Dach</span></div></div>
+          <div class="bz-leg">
+            <div><i style="background:var(--sun)"></i><span>PV</span><b>${kwh(m.pv)}</b></div>
+            <div><i style="background:var(--grid)"></i><span>Netz</span><b>${kwh(m.grid)}</b></div>
+            <div class="fine">kWh</div>
+          </div>
+        </div>
+        <div class="bz-x fine"><span>${esc(m.per)}</span><span>Linie = ${num(ref, ref < 1 ? 1 : 0)} kWh</span></div>
+        <div class="bz-bars"><div class="ref" style="bottom:${Math.round(ref * px)}px"></div><div class="cols" style="gap:${m.bars.length > 20 ? 3 : m.bars.length > 10 ? 4 : 10}px">${bars}</div></div>
+        <div class="bz-x fine">${m.x.map((t) => `<span>${esc(t)}</span>`).join("")}</div>
+      </div>`;
+    return `${head}${one}${two}`;
+  }
+
+  // Lernstand (0.7.0): was schon entscheidet und was noch mitläuft
+  _learnCard() {
+    const L = this._s.data.learn;
+    if (!L) return "";
+    const tag = (on) => `<span class="chipst"${on ? ' style="border-color:var(--ok);color:var(--ok);font-weight:600"' : ""}>${on ? "entscheidet" : "lernt"}</span>`;
+    const h = L.heat;
+    const hs = h.active ? h.curve : h.best ? `${h.best} · Güte ${num(h.r2, 2)}` : `${h.n} von ${h.need_n} Heizstunden`;
+    const rows = L.rooms.map((r) => {
+      const a = r.resp;
+      const sub = a.active ? `${num(a.gain / 10, 2)} K je 10 Punkte · ${a.lag} h` : a.n ? `${a.n} von 20 Prüfungen` : `${a.records} von 8 Schritten`;
+      return `<div class="setrow"><div><div class="t">${esc(r.name)}</div><div class="sub">${sub}</div></div>${tag(a.active)}</div>`;
+    }).join("");
+    return `<div class="card"><div class="t">Lernen</div>
+        <div class="setrow"><div><div class="t">Ventil-Kennlinie</div><div class="sub">${esc(hs)}</div></div>${tag(h.active)}</div>${rows}</div>`;
+  }
+
   _log() {
     const s = this._s;
     const d = s.data;
     const ranges = [[7, "7 Tage"], [30, "30 Tage"], [90, "90 Tage"], [0, "Alles"]];
-    const color = (t) => (["Auffällig", "Lüften", "Heizkurve", "Sicherheit"].includes(t) ? "var(--amb)" : ["Lernlauf", "Automatik", "Kennlinie"].includes(t) ? "var(--acc)" : "var(--ink)");
+    const color = (t) => (["Auffällig", "Lüften", "Heizkurve", "Sicherheit"].includes(t) ? "var(--amb)" : ["Lernlauf", "Automatik", "Kennlinie", "Lernen", "Prüfung"].includes(t) ? "var(--acc)" : "var(--ink)");
     const time = (iso) => fmtStamp.format(new Date(iso));
     return `<h2>Protokoll</h2>
       <div class="card">
@@ -462,7 +540,7 @@ class FbhBalancePanel extends HTMLElement {
       </div>
       <div class="card"><textarea rows="2" data-a="note" placeholder="Notiz" aria-label="Notiz">${esc(s.note)}</textarea>
         <div class="acts"><button class="btn" data-a="note-save">Speichern</button></div></div>
-      <div class="chips" style="margin:10px 0">${[["", "Alle"], ["Automatik", "Automatik"], ["Lüften", "Lüften"], ["Kennlinie", "Kennlinie"], ["Auffällig", "Auffällig"]].map(([v, l]) => `<button class="chip${(s.filter || "") === v ? " on" : ""}" data-a="filter" data-v="${v}">${l}</button>`).join("")}</div>
+      <div class="chips" style="margin:10px 0">${[["", "Alle"], ["Automatik", "Automatik"], ["Lüften", "Lüften"], ["Kennlinie", "Kennlinie"], ["Lernen", "Lernen"], ["Auffällig", "Auffällig"]].map(([v, l]) => `<button class="chip${(s.filter || "") === v ? " on" : ""}" data-a="filter" data-v="${v}">${l}</button>`).join("")}</div>
       <div class="group">${d.log.filter((e) => !s.filter || e.typ === s.filter).map((e) => `<div class="entry"><div class="line"><span style="font-weight:600;color:${color(e.typ)}">${esc(e.typ)}${e.raum ? " · " + esc(e.raum) : ""}</span><span class="fine">${time(e.t)}</span></div><div class="sub">${esc(e.text)}</div></div>`).join("")}</div>`;
   }
 
@@ -482,6 +560,7 @@ class FbhBalancePanel extends HTMLElement {
         <div class="setrow"><div><div class="t">Mindest-Durchfluss</div><div class="sub">jetzt ${num(d.safety.total, 0)} %</div></div>
           <div class="sstep"><button data-a="total" data-v="-5" aria-label="weniger">−</button><span class="sv">${num(d.settings.safety.min_total, 0)} %</span><button data-a="total" data-v="5" aria-label="mehr">+</button></div></div>
       </div>
+      ${this._learnCard()}
       <div class="foot">Version ${esc(d.version)}</div>`;
   }
 
@@ -508,16 +587,16 @@ class FbhBalancePanel extends HTMLElement {
       body = `<div class="pad">${err || "Lädt …"}</div>`;
     } else if (desk) {
       if (!s.room) s.room = d.rooms[0].slug;
-      const tabs = [["rooms", "Räume"], ["valves", "Verteiler"], ["log", "Protokoll"], ["settings", "Mehr"]];
+      const tabs = [["rooms", "Räume"], ["valves", "Verteiler"], ["bilanz", "Bilanz"], ["log", "Protokoll"], ["settings", "Mehr"]];
       const tabBar = `<nav class="tabs">${tabs.map(([v, l]) => `<button class="${s.tab === v ? "on" : ""}" data-a="tab" data-v="${v}">${l}</button>`).join("")}</nav>`;
       const content = s.tab === "rooms"
         ? `<div class="cols"><div class="col">${this._home()}</div><div class="col detail">${this._room()}</div></div>`
-        : `<div class="narrowcol" style="${s.tab === "valves" ? "max-width:900px" : ""}">${s.tab === "valves" ? this._manifold() : s.tab === "log" ? this._log() : this._settings()}</div>`;
+        : `<div class="narrowcol" style="${s.tab === "valves" ? "max-width:900px" : ""}">${s.tab === "valves" ? this._manifold() : s.tab === "bilanz" ? this._bilanz() : s.tab === "log" ? this._log() : this._settings()}</div>`;
       body = `${tabBar}<div class="pad">${err}${content}</div>`;
     } else {
       const v = s.view;
-      const content = v === "room" ? this._room() : v === "valves" ? this._manifold() : v === "log" ? this._log() : v === "settings" ? this._settings() : this._home();
-      const nav = [["home", "Räume"], ["valves", "Verteiler"], ["log", "Protokoll"], ["settings", "Mehr"]];
+      const content = v === "room" ? this._room() : v === "valves" ? this._manifold() : v === "bilanz" ? this._bilanz() : v === "log" ? this._log() : v === "settings" ? this._settings() : this._home();
+      const nav = [["home", "Räume"], ["valves", "Verteiler"], ["bilanz", "Bilanz"], ["log", "Protokoll"], ["settings", "Mehr"]];
       body = `<div class="pad mob">${err}${content}</div>
         <nav class="bottom">${nav.map(([k, l]) => `<button class="${v === k || (v === "room" && k === "home") ? "on" : ""}" data-a="view" data-v="${k}">${navIcon(k)}${l}</button>`).join("")}</nav>`;
     }
@@ -538,10 +617,12 @@ class FbhBalancePanel extends HTMLElement {
 const CSS = `
 :host{--acc:#0066cc;--acc-focus:#0071e3;--ink:#1d1d1f;--mut:#6e6e73;--bg:#f5f5f7;--card:#ffffff;--hair:#e0e0e0;--amb:#b25000;--err:#b3261e;
   --chip:rgba(210,210,215,.64);--pearl:#fafafc;--tile:#272729;--tile-ink:#ffffff;--tile-mut:#cccccc;--bar:rgba(245,245,247,.8);
+  --sun:#f0a202;--grid:#48484a;--heat:#c2410c;--wedge:#fde3d3;--wedge-ink:#9a3412;
   display:block;height:100%;background:var(--bg);color:var(--ink);
   font:400 1.0625rem/1.47 system-ui,-apple-system,BlinkMacSystemFont,"Inter",sans-serif;letter-spacing:-.022em}
 :host(.dark){--acc:#2997ff;--acc-focus:#2997ff;--ink:#f5f5f7;--mut:#a1a1a6;--bg:#000000;--card:#1c1c1e;--hair:#38383a;--amb:#ff9f0a;--err:#ff6961;
-  --chip:rgba(118,118,128,.36);--pearl:#2a2a2c;--tile:#2a2a2c;--tile-ink:#ffffff;--tile-mut:#cccccc;--bar:rgba(22,22,23,.8)}
+  --chip:rgba(118,118,128,.36);--pearl:#2a2a2c;--tile:#2a2a2c;--tile-ink:#ffffff;--tile-mut:#cccccc;--bar:rgba(22,22,23,.8);
+  --sun:#ffb81f;--grid:#aeaeb2;--heat:#f97316;--wedge:rgba(249,115,22,.22);--wedge-ink:#fdba74}
 .wrap{display:flex;flex-direction:column;height:100%}
 header{display:flex;align-items:center;gap:12px;padding:10px 16px;min-height:60px;box-sizing:border-box;background:var(--bar);
   -webkit-backdrop-filter:saturate(180%) blur(20px);backdrop-filter:saturate(180%) blur(20px);border-bottom:1px solid var(--hair);color:var(--ink)}
@@ -550,6 +631,37 @@ header h1{font-size:1.3125rem;font-weight:600;line-height:1.19;letter-spacing:-.
 .seg button{border:0;background:transparent;color:var(--ink);font-size:.75rem;padding:6px 12px;border-radius:9999px;min-height:32px}
 .seg button.on{background:var(--card);font-weight:600}
 .scroll{flex:1;overflow:auto}
+.bz-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.bz-seg button{min-width:52px;min-height:36px;font-size:.8125rem}
+.bz-flow{display:grid;grid-template-columns:52px minmax(0,1fr) auto;column-gap:10px;align-items:center;margin-top:12px}
+.bz-flow .lab{font-size:.8125rem}
+.bz-flow .val{text-align:right;font-weight:600;font-size:.9375rem;white-space:nowrap}
+.bz-in{height:18px;display:flex}
+.bz-in>div{display:flex;border-radius:4px;overflow:hidden;min-width:6px}
+.bz-in i{display:block;height:18px}
+.bz-wedge{position:relative;height:40px}
+.bz-wedge>div{height:40px;background:var(--wedge)}
+.bz-wedge>span{position:absolute;left:8px;top:12px;font-size:.875rem;font-weight:600;color:var(--wedge-ink)}
+.bz-out{height:18px;border-radius:4px;background:var(--heat)}
+.bz-note{background:var(--bg);border-radius:12px;padding:10px 12px;display:flex;align-items:baseline;gap:10px;margin-top:12px}
+.bz-note b{font-size:1.25rem;font-weight:600;white-space:nowrap}
+.bz-ring{display:flex;align-items:center;gap:16px;margin:12px 0}
+.bz-ring .r{position:relative;width:116px;height:116px;flex:none}
+.bz-ring .c{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center}
+.bz-ring .c b{font-size:1.5rem;font-weight:600;line-height:1.1}
+.bz-leg{flex:1;display:flex;flex-direction:column;gap:10px}
+.bz-leg>div{display:flex;align-items:center;gap:8px}
+.bz-leg i{width:12px;height:12px;border-radius:3px;flex:none}
+.bz-leg span{flex:1}
+.bz-leg b{font-weight:600}
+.bz-bars{position:relative;height:104px;margin:4px 0}
+.bz-bars .ref{position:absolute;left:0;right:0;border-top:1px dashed var(--mut);opacity:.5}
+.bz-bars .cols{position:absolute;inset:0;display:flex;align-items:flex-end}
+.bz-col{flex:1;display:flex;flex-direction:column;gap:1px}
+.bz-col i{display:block}
+.bz-col i:first-child{border-radius:3px 3px 0 0}
+.bz-col i:last-child{border-radius:0 0 3px 3px}
+.bz-x{display:flex;justify-content:space-between}
 .pad{padding:16px;max-width:1280px;margin:0 auto;box-sizing:border-box}
 .pad.mob{padding-bottom:110px;max-width:560px}
 h2{font-size:1.75rem;font-weight:600;line-height:1.14;letter-spacing:-.02em;margin:4px 0}

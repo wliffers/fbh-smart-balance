@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "fbh_smart_balance"
-VERSION = "0.6.14"
+VERSION = "0.7.0"
 
 CONF_VL = "vl_entity"
 CONF_OUTDOOR = "outdoor_entity"
@@ -113,7 +113,7 @@ STEADY_K = 0.3              # Rücklauf gilt als ruhig, wenn er sich in 30 min u
 CURVE_HINT_ROOMS = 2        # so viele Räume mit offenen Ventilen zu kalt = Hinweis auf die Heizkurve
 LEARN_STEADY_K = 0.1        # Lernlauf: Spreizung gilt als ruhig, wenn sich ihr Mittel so wenig ändert ...
 LEARN_WINDOW_MIN = 15       # ... zwischen zwei aufeinanderfolgenden Fenstern dieser Länge
-HIST_KEEP_HOURS = 240       # Stundenwerte für das Raummodell (10 Tage)
+HIST_KEEP_HOURS = 480       # Stundenwerte für Raummodell und Wärmebilanz (20 Tage; bis 0.6.14: 10)
 AUTO_CHECK_MIN = 15         # Automatik prüft so oft
 AUTO_HOLD_HOURS = 4         # nach einem Handeingriff pausiert die Automatik so lange
 RESEND_MIN = 15             # Stellwerte so oft neu senden (für den Notbetrieb im Aktor)
@@ -127,6 +127,8 @@ CURVE_CHECK_H = 24          # Kennlinien aus der Raumreaktion so oft prüfen
 EVAL_DAY_HOURS = 24         # Heizkurve: Mittel über so viele Stunden
 EVAL_DAY_MIN_HOURS = 12     # ... davon mindestens so viele mit Heizbetrieb je Raum
 EVAL_SOLL_SETTLE_H = 6      # 0.6.13: so viele Stunden nach einer geänderten Wunschtemperatur zählen nicht mit
+EVAL_RECENT_H = 6           # 0.7.0: so viele letzte Heizstunden entscheiden, ob gerade ein Raum offen zu kalt ist
+EVAL_RECENT_COLD = 4        # ... in so vielen davon muss er unter dem Regelband gelegen haben
 EVAL_SOLL_JUMP_K = 0.2      # ... ab dieser Änderung des Stundenmittels
 WINDOW_UNKNOWN_MIN = 10     # Fensterkontakt so lange ohne Zustand: Hinweis im Protokoll (nicht bei jedem Neustart)
 DEFAULT_PV = "sensor.gesamt_pv_erzeugniss"

@@ -243,6 +243,29 @@ def test_heating_verdict():
     assert v.verdict == "hoch"
 
 
+def test_heating_verdict_070_learned_base_recent_cold_and_one_kelvin():
+    D = ctl.UnitDay
+    tight = [D("wz", "Wohnzimmer", 0.05, 0.30, 22.05, 20), D("k", "Küche", 0.1, 0.4, 20.1, 20), D("b", "Büro", 0.2, 0.3, 19.2, 20)]
+    v = ctl.heating_verdict(tight, 33, 8, 0.1)
+    assert v.verdict == "hoch" and v.dvl == 1.0 and "1,0 K senken" in v.text      # vorher: bis 3,0 K
+    # 28.12.2026: das Wohnzimmer war nach einem Sonnentag gedrosselt, hält sonst aber nur voll offen
+    learned = [D("wz", "Wohnzimmer", 0.05, 0.30, 22.05, 20, False, 1.0)] + tight[1:]
+    v = ctl.heating_verdict(learned, 33, 8, 0.1)
+    assert v.verdict == "passt" and v.leit == "wz" and "braucht 100 %" in v.text, v.text
+    assert learned[0].need == 1.0 and tight[0].need == 0.30 and v.units[0]["need"] == 1.0
+    # gelernte Grundstellung unter dem Tagesmittel ändert nichts: es zählt, was der Raum höchstens braucht
+    assert D("x", "X", 0.0, 0.8, 20, 20, False, 0.4).need == 0.8
+    v = ctl.heating_verdict(tight, 33, 8, 0.1, ["Bad ELW"])
+    assert v.verdict == "passt" and v.dvl is None and "nicht senken" in v.text and "Bad ELW" in v.text
+    # offen und kalt bleibt "anheben", auch wenn es zuletzt so war, und ebenfalls höchstens 1 K
+    cold = [D("e", "ELW", -2.0, 1.0, 19.5, 20), D("k", "Küche", 0.1, 0.4, 20.1, 20), D("b", "Büro", 0.2, 0.3, 19.2, 20)]
+    v = ctl.heating_verdict(cold, 31, 5, 0.1, ["ELW"])
+    assert v.verdict == "tief" and v.dvl == -1.0 and "1,0 K anheben" in v.text
+    # ein Raum, der laut Grundstellung viel braucht, im Mittel aber gedrosselt war und nicht kalt ist: kein "anheben"
+    v = ctl.heating_verdict([D("wz", "Wohnzimmer", -0.3, 0.5, 21.7, 20, False, 1.0)] + tight[1:], 33, 8, 0.1)
+    assert v.verdict == "passt"
+
+
 def test_hydraulic_distribution_is_kept():
     from custom_components.fbh_smart_balance.control import design_share, design_u, plan_pcts, spread_effects, Curve
     q = {2: 0.66, 3: 0.64, 4: 2.68}

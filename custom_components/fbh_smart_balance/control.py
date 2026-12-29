@@ -632,6 +632,16 @@ class UnitDay:
     t: float            # Raumtemperatur
     n: int
     at_min: bool = False    # überwiegend am Mindest-Stellwert
+    base: float | None = None   # 0.7.0: gelernte Grundstellung (Wirkung, die den Raum über Tage hält)
+
+    @property
+    def need(self) -> float:
+        """What the room needs: the learned base position counts, not only how far it happened to be open lately.
+
+        28.12.2026: nach einem Sonnentag war das Wohnzimmer 24 h gedrosselt, das Tagesmittel sagte 30 % Wirkung und
+        die App riet "Vorlauf 3 K senken". Gehalten hat der Raum davor und danach nur mit 100 %.
+        """
+        return self.u if self.base is None else max(self.u, float(self.base))
 
 
 @dataclass
@@ -643,29 +653,38 @@ class CurveVerdict:
     units: list[dict[str, Any]] = field(default_factory=list)
 
 
-def heating_verdict(days: list[UnitDay], vl: float | None, out: float | None, tol: float) -> CurveVerdict:
+VERDICT_MAX_K = 1.0         # 0.7.0: je Empfehlung höchstens so viel am Vorlauf (vorher bis 3 K)
+
+
+def heating_verdict(days: list[UnitDay], vl: float | None, out: float | None, tol: float,
+                    recent_cold: list[str] | None = None) -> CurveVerdict:
     """Is the heating curve right? Judged by the room that needs the most (the Leitraum).
 
     Right = the Leitraum is (almost) fully open and just reaches its temperature. All rooms throttled and none
     too cold = Vorlauf higher than needed. Leitraum open and still too cold = curve too low.
+    recent_cold: rooms that were too cold with open valves in the last hours; then lowering is never advised.
     """
-    units = [{"unit": d.unit, "name": d.name, "dev": round(d.dev, 2), "u": round(d.u, 2)} for d in days]
+    units = [{"unit": d.unit, "name": d.name, "dev": round(d.dev, 2), "u": round(d.u, 2),
+              "need": round(d.need, 2)} for d in days]
     if len(days) < 3 or vl is None:
         return CurveVerdict("", None, None, "Noch zu wenig Daten (mindestens 3 Räume mit 12 Heizstunden).", units)
     # 0.6.11: Leitraum ist der kälteste unter den (fast) offenen Räumen. Vorher gewann bei gleicher Wirkung der
     # Raum mit 100 %, auch wenn seine Kennlinie schon bei 20 % voll ist und er am Minimum zu warm steht (Thea).
     # 0.6.12: ein Raum am Mindest-Stellwert ist nie Leitraum, egal was seine Kennlinie dort behauptet. Nur wenn alle
     # Räume dort stehen, zählen sie (dann ist der Vorlauf wirklich zu hoch).
+    # 0.7.0: "braucht viel" misst die gelernte Grundstellung mit, nicht nur das Mittel des letzten Tages.
     free = [d for d in days if not d.at_min] or days
-    open_days = [d for d in free if d.u >= 0.9]
-    leit = (min(open_days, key=lambda d: (d.dev, -d.u)) if open_days
-            else max(free, key=lambda d: (round(d.u, 2), -d.dev)))
+    open_days = [d for d in free if d.need >= 0.9]
+    leit = (min(open_days, key=lambda d: (d.dev, -d.need)) if open_days
+            else max(free, key=lambda d: (round(d.need, 2), -d.dev)))
     cold = [d for d in days if d.dev < -tol]
-    if leit.u >= 0.9 and leit.dev < -tol:
+    cold_open = [d for d in free if d.u >= 0.9 and d.dev < -tol]
+    if cold_open:
+        leit = min(cold_open, key=lambda d: d.dev)
         up = abs(leit.dev)
         if out is not None and leit.t - out > 3:
             up = abs(leit.dev) * (vl - out) / (leit.t - out) * 0.7
-        up = min(3.0, max(0.5, round(up * 2) / 2))
+        up = min(VERDICT_MAX_K, max(0.5, round(up * 2) / 2))
         return CurveVerdict("tief", leit.unit, -up,
                             f"Leitraum {leit.name}: Ventile offen ({leit.u * 100:.0f} %) und trotzdem "
                             f"{_de(abs(leit.dev))} K zu kalt. Mehr geht nur über die Heizkurve: Vorlauf etwa "
@@ -673,18 +692,23 @@ def heating_verdict(days: list[UnitDay], vl: float | None, out: float | None, to
                             units)
     if not cold:
         dvl = 0.0
-        if leit.u < 0.75:
-            dvl = max(dvl, (1.0 - leit.u) * (vl - leit.t) * 0.5)
+        if leit.need < 0.75:
+            dvl = max(dvl, (1.0 - leit.need) * (vl - leit.t) * 0.5)
         if leit.dev > tol and out is not None and leit.t - out > 3:
             dvl = max(dvl, leit.dev * (vl - out) / (leit.t - out) * 0.7)
+        if dvl >= 0.4 and recent_cold:
+            return CurveVerdict("passt", leit.unit, None,
+                                f"Heizkurve nicht senken: im Tagesmittel wäre Luft, aber in den letzten Stunden war "
+                                f"{', '.join(recent_cold)} bei offenen Ventilen zu kalt.", units)
         if dvl >= 0.4:
-            dvl = min(3.0, max(0.5, round(dvl * 2) / 2))
-            why = (f"alle Räume gedrosselt, selbst der Leitraum {leit.name} nur {leit.u * 100:.0f} %" if leit.u < 0.75
-                   else f"selbst der Leitraum {leit.name} ist {_de(leit.dev)} K zu warm")
+            dvl = min(VERDICT_MAX_K, max(0.5, round(dvl * 2) / 2))
+            why = (f"alle Räume gedrosselt, selbst der Leitraum {leit.name} braucht nur {leit.need * 100:.0f} %"
+                   if leit.need < 0.75 else f"selbst der Leitraum {leit.name} ist {_de(leit.dev)} K zu warm")
             return CurveVerdict("hoch", leit.unit, dvl,
                                 f"Vorlauf höher als nötig: {why}, kein Raum zu kalt. Vorlauf etwa "
-                                f"{_de(dvl)} K senken (Heizkurve flacher oder nach unten verschieben). Spart Strom.",
+                                f"{_de(dvl)} K senken (Heizkurve flacher oder nach unten verschieben). Spart Strom. "
+                                f"Danach ein paar Tage warten, die Bewertung rechnet neu.",
                                 units)
     return CurveVerdict("passt", leit.unit, None,
-                        f"Heizkurve passt: Leitraum {leit.name} mit {leit.u * 100:.0f} % Wirkung, "
+                        f"Heizkurve passt: Leitraum {leit.name} braucht {leit.need * 100:.0f} % Wirkung, "
                         f"{_de(leit.dev, 1, True)} K zum Soll.", units)
