@@ -3124,3 +3124,137 @@ async def test_070_two_days_of_operation_without_an_error(hass: HomeAssistant, c
     head, data = rows(cfgdir)
     assert all(len(r) == len(head) for r in data)
     assert len([r for r in data if r["typ"] == "Prüfung"]) >= 1 and not logs(mgr, "Prüfung")
+
+
+# ---------------------------------------------------------------- 0.7.1: Bilanz aus der Langzeitstatistik
+
+from custom_components.fbh_smart_balance.bilanz import BILANZ_HIST_RETRY_MIN, BILANZ_HIST_TRIES  # noqa: E402
+
+
+async def _stat_import(hass, now, days, strom_h=0.5, waerme_h=2.0, imp=300.0, load=1000.0, skip_share_h=0):
+    """Fill Home Assistant's own long-term statistics, as its recorder does for these sensors."""
+    from homeassistant.components.recorder.models import StatisticMeanType
+    from homeassistant.components.recorder.statistics import async_import_statistics
+    from pytest_homeassistant_custom_component.components.recorder.common import async_wait_recording_done
+
+    first = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=days * 24)
+    starts = [first + timedelta(hours=i) for i in range(days * 24)]         # bis zur letzten vollen Stunde
+    for entity, per_h, start_sum in ((BILANZ_STROM, strom_h, 400.0), (BILANZ_WAERME_TAG, waerme_h, 1500.0)):
+        meta = {"has_mean": False, "mean_type": StatisticMeanType.NONE, "has_sum": True, "name": None,
+                "source": "recorder", "statistic_id": entity, "unit_class": "energy", "unit_of_measurement": "kWh"}
+        async_import_statistics(hass, meta, [{"start": s, "state": start_sum + (i + 1) * per_h,
+                                              "sum": start_sum + (i + 1) * per_h} for i, s in enumerate(starts)])
+    for entity, val in ((BILANZ_IMPORT, imp), (BILANZ_LOAD, load)):
+        meta = {"has_mean": True, "mean_type": StatisticMeanType.ARITHMETIC, "has_sum": False, "name": None,
+                "source": "recorder", "statistic_id": entity, "unit_class": "power", "unit_of_measurement": "W"}
+        async_import_statistics(hass, meta, [{"start": s, "mean": val, "min": val, "max": val}
+                                             for s in starts[: len(starts) - skip_share_h]])
+    await async_wait_recording_done(hass)
+
+
+async def test_071_bilanz_takes_older_hours_from_the_statistics(recorder_mock, hass: HomeAssistant, cfgdir,
+                                                               hass_storage, freezer):
+    await hass.config.async_set_time_zone("Europe/Berlin")
+    freezer.move_to("2026-12-29 09:02:00+00:00")                # 10:02 Uhr Ortszeit
+    now = dt_util.utcnow()
+    await _stat_import(hass, now, days=40, skip_share_h=2)      # 40 Tage Statistik, die letzten 2 h ohne Netzanteil
+    _energy(hass, strom=863.0, waerme=40, imp=0, load=1000)
+    mgr, t = await elw_setup(hass, hass_storage, freezer)
+    _energy(hass, strom=863.4, waerme=41)                       # die App zählt selbst: 0,4 kWh ganz vom Dach
+    t = await run(mgr, hass, t, 10, freezer=freezer)
+    await hass.async_block_till_done()
+    note = [e for e in logs(mgr, "System") if "Statistik von Home Assistant" in e["text"]]
+    assert len(note) == 1 and "übernommen" in note[0]["text"], logs(mgr, "System")
+    hours = mgr._bilanz_state()["h"]
+    today = dt_util.as_local(t).strftime("%Y-%m-%d")
+    own = f"{today}T{dt_util.as_local(t).hour:02d}"
+    assert hours[own] == [0.4, 0.0, 1.0]                        # der eigene Wert bleibt
+    first_day = (dt_util.as_local(t) - timedelta(days=30)).strftime("%Y-%m-%d")
+    assert min(hours) == f"{first_day}T00"                      # 30 Tage zurück ab Mitternacht, nicht alle 40
+    local_h = dt_util.as_local(t).hour                          # volle Stunden heute vor der eigenen: 0 … 9 Uhr
+    n = 30 * 24 + local_h
+    st = mgr.data["bilanz"]["hist"]
+    assert st["done"] == "ok" and st["n"] == n and st["strom"] == round(n * 0.5, 1) and st["waerme"] == n * 2.0, st
+    assert st["unknown"] == 1.0                                 # 2 h × 0,5 kWh ohne Netzanteil
+    assert f"{n} Stunden" in note[0]["text"] and "fehlt der Netzanteil" in note[0]["text"]
+    assert hours[f"{today}T03"] == [0.5, 0.15, 2.0]             # 30 % Netz im Stundenmittel
+    assert hours[f"{today}T{local_h - 1:02d}"] == [0.5, 0.5, 2.0]   # ohne Netzanteil: zählt als Netz
+    view = mgr.bilanz_view()
+    assert view["30d"]["days"] == 30 and view["7d"]["days"] == 7 and "–" in view["30d"]["range"], view["30d"]
+    assert view["7d"]["power"] == round(6 * 12.0 + local_h * 0.5 + 0.4, 1), view["7d"]
+    assert view["30d"]["bars"][0] == [3.6, 8.4] and view["1d"]["bars"][3] == [0.15, 0.35], view["30d"]["bars"][0]
+    assert view["30d"]["az"] == 4.0
+    # einmalig: weder im weiteren Betrieb noch nach einem Neustart ein zweites Mal
+    before = {k: list(v) for k, v in hours.items() if k < own}
+    t = await run(mgr, hass, t, 120, freezer=freezer)
+    assert {k: v for k, v in mgr._bilanz_state()["h"].items() if k < own} == before
+    assert len([e for e in logs(mgr, "System") if "Statistik von Home Assistant" in e["text"]]) == 1
+    head, data = rows(cfgdir)
+    assert any(r["typ"] == "System" and "Stunden aus der Statistik" in r["text"] for r in data)
+    assert all(len(r) == len(head) for r in data)
+    # Neustart von Home Assistant: der Stand ist gespeichert, es wird nichts noch einmal geholt
+    await mgr.async_save_now()
+    entry = hass.config_entries.async_entries(DOMAIN)[0]
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    mgr2 = hass.data[DOMAIN]["manager"]
+    assert mgr2 is not mgr and mgr2.data["bilanz"]["hist"]["done"] == "ok"
+    t = await run(mgr2, hass, t, 60, freezer=freezer)
+    assert len([e for e in logs(mgr2, "System") if "Statistik von Home Assistant" in e["text"]]) == 1
+    assert {k: v for k, v in mgr2._bilanz_state()["h"].items() if k < own} == before
+
+
+async def test_071_first_own_hour_is_completed_and_later_hours_stay(recorder_mock, hass: HomeAssistant, cfgdir,
+                                                                   hass_storage, freezer):
+    await hass.config.async_set_time_zone("Europe/Berlin")
+    freezer.move_to("2026-12-29 09:02:00+00:00")
+    now = dt_util.utcnow()
+    await _stat_import(hass, now, days=3)
+    mgr, t = await elw_setup(hass, hass_storage, freezer)
+    local = dt_util.as_local(t)
+    day = local.strftime("%Y-%m-%d")
+    yesterday = (local - timedelta(days=1)).strftime("%Y-%m-%d")
+    b = mgr._bilanz_state()                                     # 0.7.0 läuft seit gestern 18:40 Uhr
+    b["h"] = {f"{yesterday}T18": [0.1, 0.1, 0.0], f"{yesterday}T19": [0.7, 0.0, 3.0], f"{day}T05": [0.6, 0.6, 2.0]}
+    b.pop("hist")                                               # Stand beim Update: noch nichts übernommen
+    t = await run(mgr, hass, t, 10, freezer=freezer)
+    await hass.async_block_till_done()
+    hours = mgr._bilanz_state()["h"]
+    assert hours[f"{yesterday}T18"] == [0.5, 0.15, 2.0]         # die angebrochene Stunde zeigt jetzt die ganze
+    assert hours[f"{yesterday}T19"] == [0.7, 0.0, 3.0] and hours[f"{day}T05"] == [0.6, 0.6, 2.0]
+    assert f"{day}T03" not in hours                             # nach dem eigenen Beginn kommt nichts aus der Statistik
+    assert hours[f"{yesterday}T17"] == [0.5, 0.15, 2.0] and mgr.data["bilanz"]["hist"]["first"] < f"{yesterday}T00"
+
+
+async def test_071_unreadable_statistics_never_stop_the_app(hass: HomeAssistant, cfgdir, hass_storage, freezer, caplog):
+    freezer.move_to("2026-12-29 09:02:00+00:00")
+    _energy(hass, strom=863.0, waerme=40, imp=400, load=1000)
+    mgr, t = await elw_setup(hass, hass_storage, freezer)
+    calls = []
+
+    async def broken(now):
+        calls.append(now)
+        raise RuntimeError("database is locked")
+
+    mgr._bilanz_hist_read = broken
+    mgr._bilanz_state().pop("hist")                             # der Versuch beim Einrichten zählt hier nicht mit
+    _energy(hass, strom=863.5, waerme=42)
+    t = await run(mgr, hass, t, 5 * BILANZ_HIST_RETRY_MIN * (BILANZ_HIST_TRIES + 3), freezer=freezer)
+    assert len(calls) == BILANZ_HIST_TRIES                      # im Abstand, nicht bei jeder Messung, und dann Schluss
+    assert all(b - a >= timedelta(minutes=BILANZ_HIST_RETRY_MIN) for a, b in zip(calls, calls[1:]))
+    note = [e for e in logs(mgr, "System") if "Statistik von Home Assistant" in e["text"]]
+    assert len(note) == 1 and "nicht lesbar" in note[0]["text"] and mgr.data["bilanz"]["hist"]["done"] == "fehler"
+    assert mgr.bilanz_view()["1d"]["power"] == 0.5 and mgr.snapshot()["rooms"]      # die App zählt und regelt weiter
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+
+async def test_071_without_a_recorder_the_bilanz_counts_from_the_installation(hass: HomeAssistant, cfgdir,
+                                                                             hass_storage, freezer):
+    freezer.move_to("2026-12-29 09:02:00+00:00")
+    _energy(hass, strom=863.0, waerme=40, imp=400, load=1000)
+    mgr, t = await elw_setup(hass, hass_storage, freezer)
+    t = await run(mgr, hass, t, 30, freezer=freezer)
+    assert not [e for e in logs(mgr, "System") if "Statistik" in e["text"]]         # erst einmal später noch versuchen
+    t = await run(mgr, hass, t, BILANZ_HIST_RETRY_MIN * (BILANZ_HIST_TRIES + 2), freezer=freezer)
+    note = [e for e in logs(mgr, "System") if "Statistik" in e["text"]]
+    assert len(note) == 1 and "keine Statistik" in note[0]["text"] and mgr.data["bilanz"]["hist"]["done"] == "ohne"

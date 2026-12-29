@@ -408,7 +408,8 @@ Wird er auf den letzten 20 Prüfungen schlechter, fällt er zurück. Beides steh
 - Umschalter 1d (heute bis jetzt, je Stunde), 7d und 30d (je Tag).
 - Die App sammelt die Stundenwerte selbst und hebt 35 Tage auf. Strom aus `sensor.heizung_gesamtverbrauch`, Wärme aus
   dem Tageszähler der Weishaupt, Netzanteil je Messpunkt aus `sensor.import_power` / `sensor.load_power`. Fehlt der
-  Netzanteil länger als 15 Minuten, zählt der Strom als Netz. Der Reiter füllt sich ab der Installation.
+  Netzanteil länger als 15 Minuten, zählt der Strom als Netz. Der Reiter füllt sich ab der Installation
+  (ab 0.7.1 kommen die Tage davor aus der Statistik von Home Assistant, siehe unten).
 
 **Heizkurven-Bewertung**
 
@@ -427,6 +428,27 @@ Prüfungen und Fehler mit und ohne Lerner, dazu der Stand der Kennlinie aus der 
 bleiben 20 statt 10 Tage im Speicher.
 
 **Nichts davon kann die Automatik anhalten:** Bilanz und Lernkern laufen abgesichert neben ihr her.
+
+## Bilanz mit den Tagen vor der Installation (0.7.1)
+
+In 0.7.0 begann der Reiter „Bilanz“ bei null und füllte sich erst ab der Installation. Home Assistant führt für die
+Sensoren der Bilanz aber selbst eine Langzeitstatistik mit Stundenwerten. Die holt die App jetzt einmalig nach.
+
+- Beim ersten Start nach dem Update liest die App die Stundenwerte der letzten 30 Tage aus der Statistik von
+  Home Assistant: Strom aus `sensor.heizung_gesamtverbrauch` (Ersatz: `sensor.heizung_verbrauch_tag`), Wärme aus
+  `sensor.wh_statistik_evoblock_gesamt_energie_heute`, Netzanteil aus `sensor.import_power` / `sensor.load_power`.
+- Gefüllt werden nur die Stunden, bevor die App selbst gezählt hat. Selbst gezählte Stunden bleiben. Einzige
+  Ausnahme ist die erste eigene Stunde: sie wurde nur ab dem Moment der Installation gezählt und zeigt jetzt die
+  ganze Stunde, wenn die Statistik dort mehr Strom ausweist.
+- Der Netzanteil der alten Stunden ist das Stundenmittel Netzbezug / Hausverbrauch, also gröber als die
+  5-Minuten-Werte ab der Installation. Fehlt er in der Statistik, zählt der Strom als Netz; wie viele kWh das
+  betrifft, steht im Protokoll.
+- Der Wärmezähler der Weishaupt zählt nur ganze kWh. Tageswerte stimmen, einzelne alte Stunden sind grob.
+- Sprünge, die größer sind als die Heizung in der Zeit ziehen kann, zählen nicht (wie im laufenden Betrieb).
+- Im Protokoll steht ein Eintrag „System“: wie viele Stunden übernommen wurden, ab wann, und die Summen für Strom
+  und Wärme. Steht in der Statistik nichts Älteres, sagt der Eintrag das.
+- Ist die Statistik nicht lesbar, versucht es die App fünfmal im Abstand von 30 Minuten und zählt dann ab der
+  Installation weiter. Die Automatik läuft dabei unberührt.
 
 ## Installation (HACS)
 

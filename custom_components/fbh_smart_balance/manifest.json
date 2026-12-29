@@ -1,6 +1,9 @@
 {
   "domain": "fbh_smart_balance",
   "name": "FBH Smart Balance",
+  "after_dependencies": [
+    "recorder"
+  ],
   "codeowners": [
     "@wliffers"
   ],
@@ -17,5 +20,5 @@
   "iot_class": "calculated",
   "requirements": [],
   "single_config_entry": true,
-  "version": "0.7.0"
+  "version": "0.7.1"
 }
