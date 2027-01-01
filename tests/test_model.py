@@ -160,6 +160,13 @@ def test_fit_finds_dead_time_and_gains():
     assert abs(m.a - 0.06) < 0.01 and abs(m.b - 0.03) < 0.01 and abs(m.c - 0.2) < 0.05 and m.r2 > 0.8
     assert ctl.Model.from_dict(m.as_dict()).tau == 2
     assert ctl.fit(synth(hours=10), "x") is None                      # zu wenig Stunden
+    # 0.7.2: erst beweisen, dann benutzen. Das Modell gilt nur, wenn es auch Stunden erklärt, die es nicht gesehen hat
+    assert m.cv is not None and m.cv > 0.7 and ctl.Model.from_dict(m.as_dict()).cv == round(m.cv, 3)
+    stored = m.as_dict()
+    stored.pop("cv")                                                  # so steht es aus 0.7.1 im Speicher
+    assert not ctl.Model.from_dict(stored).ok
+    weak = ctl.Model(a=0.06, b=0.03, c=0.0, d=0.0, tau=1, r2=0.6, rmse=0.02, n=100, cv=0.05)
+    assert not weak.ok and ctl.Model(a=0.06, b=0.03, c=0.0, d=0.0, tau=1, r2=0.6, rmse=0.02, n=100, cv=0.3).ok
 
 
 def _eff(u):

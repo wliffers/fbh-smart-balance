@@ -5,12 +5,15 @@ from dataclasses import dataclass, field
 import math
 from typing import Any, Callable, Iterable
 
+from .learn import cv_r2
+
 MIN_PCT_FLOOR = 15.0        # darunter öffnet ein thermischer Antrieb bei 10 min PWM kaum noch
 MIN_PCT_SPAN = 10.0         # Kreise mit viel Bedarf laut Abgleich bekommen bis zu 15 + 10 %
 MIN_PCT_UNKNOWN = 20.0      # kein Wert im Abgleich
 MIN_PCT_TIGHT = 30.0        # Räume mit knapper Reserve laut Heizlast: nie darunter
 MODEL_MIN_HOURS = 24        # so viele brauchbare Stunden braucht ein Modell
 MODEL_MIN_R2 = 0.25         # darunter erklärt das Modell zu wenig
+MODEL_MIN_CV = 0.15         # 0.7.2: so viel muss es auch auf Stunden erklären, die es beim Anpassen nicht gesehen hat
 TAU_MAX = 6                 # Totzeit des Estrichs: 0 bis 6 h werden probiert
 HORIZON_EXTRA = 3           # so viele Stunden nach der Totzeit wird vorausgerechnet
 DEADBAND_K = 0.05           # so nah an Soll ändert die Prognose-Regelung nichts
@@ -321,20 +324,24 @@ class Model:
     r2: float
     rmse: float
     n: int
+    cv: float | None = None     # 0.7.2: Güte auf Stunden, die beim Anpassen nicht dabei waren (Blöcke der Zeit nach)
 
     @property
     def ok(self) -> bool:
-        return self.n >= MODEL_MIN_HOURS and self.r2 >= MODEL_MIN_R2 and self.a > 0 and self.b >= 0
+        # 0.7.2: erst beweisen, dann benutzen. Bis 0.7.1 reichte die Güte auf den Stunden, an die es angepasst war.
+        return (self.n >= MODEL_MIN_HOURS and self.r2 >= MODEL_MIN_R2 and self.a > 0 and self.b >= 0
+                and self.cv is not None and self.cv >= MODEL_MIN_CV)
 
     def as_dict(self) -> dict[str, Any]:
         return {"a": round(self.a, 5), "b": round(self.b, 5), "c": round(self.c, 4), "d": round(self.d, 4),
-                "tau": self.tau, "r2": round(self.r2, 3), "rmse": round(self.rmse, 3), "n": self.n, "ok": self.ok}
+                "tau": self.tau, "r2": round(self.r2, 3), "rmse": round(self.rmse, 3), "n": self.n,
+                "cv": None if self.cv is None else round(self.cv, 3), "ok": self.ok}
 
     @classmethod
     def from_dict(cls, d: dict[str, Any] | None) -> "Model | None":
         if not d:
             return None
-        return cls(d["a"], d["b"], d["c"], d["d"], int(d["tau"]), d["r2"], d["rmse"], int(d["n"]))
+        return cls(d["a"], d["b"], d["c"], d["d"], int(d["tau"]), d["r2"], d["rmse"], int(d["n"]), d.get("cv"))
 
     def step(self, t: float, u: float, vl: float, out: float, pv: float) -> float:
         return t + self.a * u * (vl - t) - self.b * (t - out) + self.c * pv + self.d
@@ -347,6 +354,7 @@ def fit(hours: list[dict[str, Any]], slug: str, taus: Iterable[int] | None = Non
     """
     rows = {int(h["t"]): h for h in hours}
     best: Model | None = None
+    best_xy: tuple[list[list[float]], list[float]] = ([], [])
     for tau in (range(TAU_MAX + 1) if taus is None else taus):
         xs: list[list[float]] = []
         ys: list[float] = []
@@ -377,7 +385,9 @@ def fit(hours: list[dict[str, Any]], slug: str, taus: Iterable[int] | None = Non
         if model.a <= 0:
             continue
         if best is None or model.r2 > best.r2 + 0.01:
-            best = model
+            best, best_xy = model, (xs, ys)
+    if best is not None:
+        best.cv = cv_r2(best_xy[0], best_xy[1])
     return best
 
 

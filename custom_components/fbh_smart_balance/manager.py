@@ -38,6 +38,27 @@ from .const import (
     OVER_RISE_K,
     OVER_STEP_MIN,
     OVER_STEP_PCT,
+    OVER_SETTLE_MIN,
+    OVER_SETTLE_LOW,
+    OVER_SETTLE_HIGH,
+    OVER_FLAT_K,
+    OVER_PROOF_MIN,
+    WARM_LOW_H,
+    WARM_LOW_MIN_H,
+    WARM_FREE_K,
+    WARM_SHARE,
+    WARM_SHARE_PROVEN,
+    WARM_GAIN_DEFAULT,
+    WARM_GAIN_MIN,
+    WARM_GAIN_MAX,
+    WARM_REFILL_U,
+    WARM_REFILL_GAP_MIN,
+    WARM_PUSH_MAX_K,
+    HALT_RETURN_O,
+    HALT_REFILL_O,
+    HALT_STEP_OVER_U,
+    HALT_RETURN_DEV_K,
+    HALT_RETURN_TREND,
     OVER_SUN_H,
     SHALLOW_THROTTLE_K,
     SHALLOW_DEV_K,
@@ -150,7 +171,7 @@ from .const import (
     ZONE_OF,
     ZONES,
 )
-from .bilanz import BILANZ_COLS, BILANZ_EXPORT, BILANZ_IMPORT, BILANZ_LOAD, BILANZ_STROM, BilanzMixin
+from .bilanz import BILANZ_COLS, BILANZ_EXPORT, BILANZ_IMPORT, BILANZ_LOAD, BILANZ_STROM, NET_COLS, BilanzMixin
 from .control import (
     DEFAULT_CURVE,
     LIMITS,
@@ -193,6 +214,8 @@ from .model import (
     step_closer_keep_flow,
     step_open,
 )
+from .learn import halt_want
+from .learn import shape as curve_shape
 from .learn_ha import ENT_HEAT_W, ENT_WEICHE, LearnMixin
 from .safety import flow_block, share
 
@@ -959,6 +982,8 @@ class Manager(BilanzMixin, LearnMixin):
         head += ["verdichter", "verdichter_starts_heute", "verdichter_laufzeit_heute"]
         # ab 0.7.0: Netz und Haus, Bilanz, Stand der Lerner
         head += ["netz_bezug", "haus_leistung", "netz_einspeisung", "strom_zaehler"] + BILANZ_COLS + self._lk_head()
+        head += self._lk_head2()            # ab 0.7.2
+        head += NET_COLS                    # ab 0.7.2: Hausnetz im Reiter Bilanz, heute bis jetzt
         return head
 
     def _snapshot_cols(self) -> list[str]:
@@ -1051,10 +1076,10 @@ class Manager(BilanzMixin, LearnMixin):
         row += [_de(self._num(BILANZ_IMPORT), 0), _de(self._num(BILANZ_LOAD), 0), _de(self._num(BILANZ_EXPORT), 0),
                 _de(self._num(BILANZ_STROM), 3)]
         try:
-            row += self._bilanz_cols() + self._lk_cols()
+            row += self._bilanz_cols() + self._lk_cols() + self._lk_cols2() + self._net_cols()
         except Exception:  # noqa: BLE001 - das Protokoll schreibt weiter, auch wenn ein Lerner klemmt
             _LOGGER.exception("Protokollspalten Bilanz/Lernkern")
-            row += [""] * (len(BILANZ_COLS) + len(self._lk_head()))
+            row += [""] * (len(BILANZ_COLS) + len(self._lk_head()) + len(self._lk_head2()) + len(NET_COLS))
         return row
 
     def log(self, typ: str, slug: str | None, text: str, valve: int | None = None,
@@ -1295,6 +1320,10 @@ class Manager(BilanzMixin, LearnMixin):
     def _comp_flush(self, c: dict[str, Any]) -> None:
         if c.get("on") is None and not c.get("starts") and not c.get("run_s"):
             return                              # kein Stromzähler: keine Zeile
+        try:
+            self._net_day_comp(c)               # 0.7.2: der Tag bleibt fürs Hausnetz im Reiter Bilanz stehen
+        except Exception:  # noqa: BLE001 - die Tageszeile kommt auch ohne
+            _LOGGER.exception("Hausnetz: Tageswerte des Verdichters")
         short = c.get("short")
         # ein Lauf, der heute endete, kann vor Tagen begonnen haben: dann in Stunden
         short_txt = "" if not short else (f", kürzester Lauf {short / 60:.0f} min" if short < 7200
@@ -2127,13 +2156,18 @@ class Manager(BilanzMixin, LearnMixin):
         return and spread. Only when the room is close to its Soll; aborted when it moves away.
         """
         probes = self.data["probe"]
+        # 0.7.2: Tastschritte liefern Stufen für die Kennlinie je Ventil aus dem Rücklauf. Gilt die gemeinsame Kennlinie
+        # aus der Wärmemenge, lernt daraus niemand mehr: dann wird kein Ventil mehr dafür bewegt.
+        common = self._lk_heat_curve() is not None
         for unit in list(probes):
             st = probes[unit]
             auto = self.data["auto"].get(unit) or {}
             rooms = self.unit_rooms(unit)
             dev = self._unit_dev(unit)
             hold = dt_util.parse_datetime(auto.get("hold") or "")
-            if not auto.get("on") or (hold is not None and now < hold):
+            if common:
+                self._probe_end(unit, "die Kennlinie aus der Wärmemenge gilt, dafür braucht es keine Tastschritte")
+            elif not auto.get("on") or (hold is not None and now < hold):
                 self._probe_end(unit, "Automatik pausiert")
             elif any(self.airing(r) or self.paused(r) for r in rooms):
                 self._probe_end(unit, "Lüften")
@@ -2157,6 +2191,8 @@ class Manager(BilanzMixin, LearnMixin):
             return
         if not self._last_heating or self.data["boot"]:
             return
+        if common or not (self._lk().get("boot") or {}).get("done"):
+            return      # 0.7.2: auch nicht, solange die Vorgeschichte noch nicht übernommen ist (sie kann die Kennlinie bringen)
         for unit in self.units():
             if len(probes) >= PROBE_PARALLEL:
                 return
@@ -2575,6 +2611,7 @@ class Manager(BilanzMixin, LearnMixin):
             short = bool(cur.get("win")) and cur["ref"] - cur.get("low", cur["ref"]) < AIR_SHORT_K
             if back or short or minutes >= AIR_MAX_MIN:
                 del air[slug]
+                self.data.setdefault("air_end", {})[slug] = now.isoformat()     # 0.7.2: danach erholt sich der Raum erst
                 total = (now - begin).total_seconds() / 60
                 why = (f"wieder {_de(ist)} °C" if back else
                        f"kurz gelüftet, der Raum ist nur {_de(cur['ref'] - cur.get('low', cur['ref']))} K gefallen" if short else
@@ -2892,6 +2929,9 @@ class Manager(BilanzMixin, LearnMixin):
                 c = cur["T"].setdefault(slug, [0.0, 0])
                 c[0] += ist
                 c[1] += 1
+            if self.airing(slug):           # 0.7.2: Stunden mit Lüften zählen nicht für das Tagestief
+                air = cur.setdefault("air", {})
+                air[slug] = air.get(slug, 0) + 1
             u = self.room_flow(slug)
             if u is not None:
                 c = cur["u"].setdefault(slug, [0.0, 0])
@@ -2930,6 +2970,8 @@ class Manager(BilanzMixin, LearnMixin):
                 row[key] = round(c[0] / c[1], digits)
         if cur.get("uv"):
             row["uv"] = {k: round(v[0] / v[1], 3) for k, v in cur["uv"].items() if v[1] >= 6}
+        if cur.get("air"):
+            row["air"] = dict(cur["air"])
         hist = self.data["hist"]
         hist.append(row)
         del hist[: max(0, len(hist) - HIST_KEEP_HOURS)]
@@ -3092,15 +3134,22 @@ class Manager(BilanzMixin, LearnMixin):
             self._fit_models()
         self._save()
 
-    async def _bootstrap_hist(self) -> None:
-        """First start: hourly values from the protocol of the last days, so the model starts with data."""
-        path = self.hass.config.path(FILE_DIR, FILE_LOG)
+    def _protocol_path(self) -> tuple[str, Any]:
         tz = dt_util.get_time_zone(self.hass.config.time_zone) or dt_util.DEFAULT_TIME_ZONE
+        return self.hass.config.path(FILE_DIR, FILE_LOG), tz
+
+    async def _protocol_hours(self) -> list[dict[str, Any]]:
+        """Hourly rows from the whole protocol file (read in a worker thread)."""
+        path, tz = self._protocol_path()
         layout = {r["slug"]: [v for v in r["valves"] if v not in self.excluded()] for r in ROOMS}
         close = {v: self.close_at(v) for v in VALVES}
         weights = {v: self.weight(v) for v in VALVES}
+        return await self.hass.async_add_executor_job(_hist_from_csv, path, tz, layout, close, weights)
+
+    async def _bootstrap_hist(self) -> None:
+        """First start: hourly values from the protocol of the last days, so the model starts with data."""
         try:
-            rows = await self.hass.async_add_executor_job(_hist_from_csv, path, tz, layout, close, weights)
+            rows = await self._protocol_hours()
         except (OSError, ValueError, KeyError) as err:
             _LOGGER.warning("Stundenwerte aus dem Protokoll nicht lesbar: %s", err)
             return
@@ -3216,6 +3265,10 @@ class Manager(BilanzMixin, LearnMixin):
                 d["vln"] += 1
 
     def _day_flush(self, date: str | None) -> None:
+        try:
+            self._net_day_units(date)       # 0.7.2: der Tag bleibt fürs Hausnetz im Reiter Bilanz stehen
+        except Exception:  # noqa: BLE001 - die Tageszeile kommt auch ohne
+            _LOGGER.exception("Hausnetz: Tageswerte der Räume")
         day = self.data.get("day") or {}
         for unit in self.units():
             d = day.get(unit)
@@ -3372,9 +3425,19 @@ class Manager(BilanzMixin, LearnMixin):
                  after=" ".join(f"{p:.0f}" for p in target.values()))
         return text
 
+    def _over_settle_min(self, unit: str) -> int:
+        """Minutes after the last step until the room has answered it: the learned response time once it is proven."""
+        try:
+            proven = self._lk_resp_gain(unit)
+        except Exception:  # noqa: BLE001
+            proven = None
+        if proven is None:
+            return OVER_SETTLE_MIN
+        return int(max(OVER_SETTLE_LOW, min(OVER_SETTLE_HIGH, proven[1] * 60)))
+
     def _over_open(self, unit: str, st: dict[str, Any], now: datetime, current: dict[int, float],
                    curves: dict[int, Curve], ist: float, dev: float, tol: float, warm: float, pause: bool, pv: float,
-                   head: str) -> str | None:
+                   head: str, trend: float | None = None, mins_since: int | None = None) -> str | None:
         """0.6.12: too cold although the curve calls the valves full: open further and see whether the room answers.
 
         Rises: the curve was too short, "full from" moves up. No answer up to 100 %: back, it is the heating curve.
@@ -3396,14 +3459,18 @@ class Manager(BilanzMixin, LearnMixin):
                     return None
                 return self._over_move(unit, st, now, current, down, f"{head}. Mehr Öffnung hat nichts gebracht, zurück.")
             if over.pop("air", None):               # gelüftet: neuer Vergleichswert, neue Wartezeit
-                over.update({"ist0": round(ist, 2), "t": now.isoformat()})
+                over.update({"ist0": round(ist, 2), "t": now.isoformat(), "t0": now.isoformat(), "trend0": 0.0})
             if dev > warm:
                 st.pop("over")                      # warm genug: ab hier regelt wieder die normale Automatik
                 return None
             if pause:
                 return f"{head}. Versuch über die Kennlinie hinaus läuft, wartet auf den Heizbetrieb."
             since = now - (dt_util.parse_datetime(over["t"]) or now)
-            if ist - float(over["ist0"]) >= OVER_RISE_K - 1e-6 and not sun:
+            # 0.7.2: was der Raum vor dem Versuch schon an Anstieg hatte, ist nicht die Wirkung des Versuchs
+            began_t = dt_util.parse_datetime(over.get("t0") or over["t"]) or now
+            drift = float(over.get("trend0") or 0.0) * max(0.0, (now - began_t).total_seconds() / 3600.0)
+            if (ist - float(over["ist0"]) - drift >= OVER_RISE_K - 1e-6 and not sun
+                    and since >= timedelta(minutes=OVER_PROOF_MIN) - timedelta(seconds=30)):
                 for v, p in current.items():
                     if p > curves[v].p1 + 0.5:
                         self.data["vcurve"].setdefault(str(v), {})["p1_min"] = {"p": p, "t": now.isoformat()}
@@ -3448,8 +3515,20 @@ class Manager(BilanzMixin, LearnMixin):
                 return None
             if now - first < timedelta(minutes=OVER_AFTER_MIN) - timedelta(seconds=30):
                 return None
+            # 0.7.2: erst, wenn der letzte Schritt ganz im Raum angekommen ist und der Raum nicht mehr steigt. Sonst
+            # hält der Versuch den verspäteten Anstieg für seine eigene Wirkung und schiebt "voll offen" nach oben.
+            settle = self._over_settle_min(unit)
+            if mins_since is not None and mins_since < settle - 1:
+                return None
+            if trend is not None and trend >= OVER_FLAT_K:
+                return None
+            # nach dem Lüften erholt sich der Raum von selbst: auch das wäre nicht die Wirkung des Versuchs
+            aired = [dt_util.parse_datetime((self.data.get("air_end") or {}).get(r) or "") for r in self.unit_rooms(unit)]
+            if any(x is not None and now - x < timedelta(minutes=settle) for x in aired):
+                return None
             st.pop("full_t", None)                  # ein späterer Versuch wartet wieder von vorn
-            st["over"] = {"from": {str(v): p for v, p in current.items()}, "ist0": round(ist, 2)}
+            st["over"] = {"from": {str(v): p for v, p in current.items()}, "ist0": round(ist, 2),
+                          "t0": now.isoformat(), "trend0": round(max(0.0, trend or 0.0), 3)}
         up = {v: min(100.0, p + OVER_STEP_PCT) for v, p in current.items()}
         return self._over_move(unit, st, now, current, up,
                                f"{head}. Zu kalt, obwohl die Ventile laut Kennlinie voll offen sind.")
@@ -3555,6 +3634,9 @@ class Manager(BilanzMixin, LearnMixin):
             raw = None if raw_room is None else self.ist(raw_room)
             steady = self._steady_u(st, now)
             back = base if steady is None else steady
+            hold_u = None if raw_room is None else self._hold_u(unit, float(solls[raw_room]), plan, now)
+            if hold_u is not None:
+                back = max(u_floor, hold_u)
             if (not any(self.paused(r) for r in rooms) and not any(self.window_open(r) for r in rooms)
                     and raw is not None and raw < float(solls[raw_room]) and u_now < back - 0.01):
                 pcts = plan(back)
@@ -3652,10 +3734,16 @@ class Manager(BilanzMixin, LearnMixin):
             else:
                 ep["peak"] = round(max(float(ep["peak"]), dev), 2)
         back = base if steady is None else steady
+        # 0.7.2: gibt es die berechnete Haltestellung, ist sie "die Stellung, die den Raum hält". Die zuletzt ruhige
+        # Stellung stammt oft aus dem Aufheizen (Ventile ganz offen, Raum zwei Stunden lang am Soll vorbei): dorthin
+        # sprang der Abfang zurück (30.12. 02:50 Wohnzimmer 100 %, 31.12. ELW 90 %), und der Raum pendelte.
+        hold_u = self._hold_u(unit, soll, plan, now)
+        if hold_u is not None:
+            back = max(u_floor, hold_u)
         proj = ist + (trend or 0.0) * OVERSHOOT_LOOK_H
         catch = None
         if u_now < back - 0.01:
-            if dev < -tol and steady is not None:
+            if dev < -tol and (steady is not None or hold_u is not None):
                 catch = "zu kalt und gedrosselt"
             elif (ep is not None and ep.get("ext") and float(ep["peak"]) >= CATCH_PEAK_K
                     and dev <= CATCH_DEV_K + 1e-6):
@@ -3665,23 +3753,30 @@ class Manager(BilanzMixin, LearnMixin):
             st.pop("ep", None)
         if not catch:
             over = self._over_open(unit, st, now, current, curves, ist, dev, tol, warm, pause, pv,
-                                   f"Raum {_de(ist, 2)} °C{where}, Soll {_de(soll)} °C")
+                                   f"Raum {_de(ist, 2)} °C{where}, Soll {_de(soll)} °C", trend, mins_since)
             if over:
                 return wait(over, True)
         far = False
+        # 0.7.2: das Raummodell entscheidet nur, wenn es einen klar daneben liegenden Raum auch Richtung Soll stellt.
+        # In der Nachrechnung hielt es einen Raum zwei Tage 4 K zu warm fest ("Bleibt bei 46 %"), weil es nur in
+        # engen Grenzen um die Grundstellung stellen darf. Dann entscheidet der Trend.
+        use_model, m_u, m_pred, m_keep = False, u_now, soll, proj
+        if not catch and model is not None and model.ok and vl is not None and out is not None:
+            hour = int(now.timestamp() // 3600)
+            by_t = {int(h["t"]): h for h in self._unit_rows(unit)[-(model.tau + 2):]}
+            u_past = [((by_t.get(hour - k) or {}).get("u") or {}).get(unit, u_now) for k in range(model.tau, 0, -1)]
+            m_u, m_pred, m_keep = choose(model, soll, ist, u_past, u_now, base, eff, vl, out, pv,
+                                         lim["max_du"], lim["corr"], act_band=tol)
+            use_model = not ((dev > warm and m_u >= u_now - 1e-9) or (dev < -tol and m_u <= u_now + 1e-9))
         if catch:
             # Abfang: nicht warten, bis der Raum unter Soll liegt, und nicht in kleinen Schritten zurück
             new_u, pred, keep = round(back, 3), soll, proj
             mode, gap, force = "Abfang", 0, True
             st.pop("ep", None)
-            reason = (f"Raum {_de(ist, 2)} °C{where}, Soll {_de(soll)} °C: {catch}. Zurück auf die Stellung, "
-                      f"die den Raum zuletzt gehalten hat")
-        elif model is not None and model.ok and vl is not None and out is not None:
-            hour = int(now.timestamp() // 3600)
-            by_t = {int(h["t"]): h for h in self._unit_rows(unit)[-(model.tau + 2):]}
-            u_past = [((by_t.get(hour - k) or {}).get("u") or {}).get(unit, u_now) for k in range(model.tau, 0, -1)]
-            new_u, pred, keep = choose(model, soll, ist, u_past, u_now, base, eff, vl, out, pv,
-                                       lim["max_du"], lim["corr"], act_band=tol)
+            reason = (f"Raum {_de(ist, 2)} °C{where}, Soll {_de(soll)} °C: {catch}. Zurück auf die "
+                      f"{'berechnete Haltestellung' if hold_u is not None else 'Stellung, die den Raum zuletzt gehalten hat'}")
+        elif use_model and model is not None:
+            new_u, pred, keep = m_u, m_pred, m_keep
             mode, gap = "Modell", max(30, model.tau * 30)
             reason = (f"Raum {_de(ist, 2)} °C{where}, Soll {_de(soll)} °C. Prognose in {model.tau + 3} h: "
                       f"{_de(keep, 2)} °C bei {now_txt}")
@@ -3718,9 +3813,72 @@ class Manager(BilanzMixin, LearnMixin):
             # frisches Sonnen-/Fremdwärme-Hoch: flach drosseln, Boden geladen lassen (sonst sackt der Raum abends ab).
             # Dauerwärme (Hoch älter als SHALLOW_MAX_H) oder stark fremdbeheizt: voll drosseln bis zum Minimum.
             new_u = max(new_u, base - SHALLOW_THROTTLE_K)
-        if new_u < u_now:
+        # 0.7.2: Drosseln nach dem Tagestief. Gedrosselt wird nur, was auch am kühlsten Punkt der letzten 24 h zu warm
+        # war (plus der Teil eines Hochs über WARM_FREE_K). Was darunter schon zu ist, öffnet wieder: so lädt der Boden
+        # nach, bevor der Raum unter Soll fällt. Der Abfang und alles unter Soll bleiben, wie sie sind.
+        low_lim, refill, back_down, wf = u_floor, False, False, None
+        if not pause and not catch:
+            try:
+                wf = self._warm_floor(unit, lead_room, dev, back, plan, now, soll)
+            except Exception:  # noqa: BLE001 - dann gilt die Regelung wie bisher
+                _LOGGER.exception("Drosselgrenze nach dem Tagestief")
+        if wf is None:
+            st.pop("wf", None)
+        else:
+            st["wf"] = {k: wf[k] for k in ("low", "allow", "u", "mean", "o", "hold", "n", "src", "run", "ret", "sure")}
+            low_lim = max(u_floor, wf["u"])
+            points = abs(wf["allow"]) * 100
+            low_k = "" if wf["low"] is None else f"{round(wf['low'], 1) + 0.0:+.1f}".replace(".", ",")   # nie "-0,0"
+            low_txt = "" if wf["low"] is None else (
+                f"am kühlsten Punkt der letzten {WARM_LOW_H} h lag der Raum {low_k} K zum Soll")
+            if wf["hold"] is not None:
+                # Ziel in beide Richtungen: die berechnete Haltestellung, korrigiert um das, was die letzten 24 h sagen
+                pct = lambda x: f"{max(0.0, min(1.0, x)) * 100:.0f} %"  # noqa: E731
+                src_txt = "nach Vorlauf und Außentemperatur" if wf["src"] == "Wetter" else f"aus {wf['n']} Tagen"
+                basis = f"berechnete Haltestellung {pct(wf['hold'])} ({src_txt})"
+                if wf["run"] is not None:
+                    basis += f", die letzten {WARM_LOW_H} h verlangen {pct(wf['run'])} (Tief {low_k} K zum Soll)"
+                if dev > WARM_FREE_K:
+                    basis += f", der Raum liegt {_de(dev)} K über Soll"
+                ret_lim = max(u_floor, wf["u_ret"])
+                # verglichen wird die Öffnung (in ihr ist die Haltestellung gerechnet), nicht die Wirkung: stehen die
+                # Ventile anders verteilt als der Stellplan, passt die Wirkung nicht zur Öffnung
+                cur_o = self._lk_opening(unit, current, cap=True)
+                over = (cur_o is not None and wf["sure"] and cur_o > wf["ret"] + HALT_RETURN_O
+                        and u_now > ret_lim + 1e-6)
+                under = cur_o is not None and cur_o < wf["o"] - HALT_REFILL_O
+                if (over and dev >= -HALT_RETURN_DEV_K and new_u <= u_now + 1e-9
+                        and (trend is None or trend > -HALT_RETURN_TREND)):
+                    # nach Aufheizen oder Lüften: der Raum ist wieder am Soll, die Ventile stehen noch darüber. Zurück,
+                    # bevor der Raum davonläuft (29./30.12.: ELW 80 bis 90 %, 16 Stunden später 1 K zu warm, dann
+                    # bis 17 % gedrosselt und in der Nacht darauf wieder zu kalt).
+                    new_u, back_down, mode = round(ret_lim, 3), True, "Haltestellung"
+                    pred = keep = soll
+                    reason = (f"Raum {_de(ist, 2)} °C{where}, Soll {_de(soll)} °C: der Raum "
+                              f"{'ist am Soll' if dev < 0.15 else 'liegt über Soll'}, die Ventile stehen höher als "
+                              f"nötig. Zurück auf {pct(wf['ret'])} Öffnung: {basis}")
+                elif under and dev >= -tol and new_u <= u_now + 1e-9:
+                    new_u, refill, mode = round(low_lim, 3), True, "Haltestellung"
+                    pred = keep = soll
+                    reason = (f"Raum {_de(ist, 2)} °C{where}, Soll {_de(soll)} °C: die Ventile stehen tiefer als nötig. "
+                              f"Wieder auf {pct(wf['o'])} Öffnung, der Boden lädt wieder: {basis}")
+                elif new_u < u_now and new_u < low_lim and wf["u"] > u_floor + 1e-6:
+                    reason = f"{reason}. Nicht tiefer als {pct(wf['o'])} Öffnung: {basis}"
+            else:
+                shift = (f"{points:.0f} Punkte darunter" if wf["allow"] >= 0.005
+                         else f"{points:.0f} Punkte darüber" if wf["allow"] <= -0.005 else "genau dort")
+                day_txt = (f"{low_txt}, bei im Mittel {wf['mean'] * 100:.0f} % Öffnung. Die Ventile bleiben mindestens "
+                           f"{shift}")
+                if new_u < u_now and new_u < low_lim and wf["u"] > u_floor + 1e-6:
+                    reason = f"{reason}. Tagesgang: {day_txt}"    # nur wenn diese Grenze bremst, nicht der Mindest-Stellwert
+                elif u_now < low_lim - WARM_REFILL_U and dev >= -tol and new_u <= u_now + 1e-9:
+                    new_u, refill, mode = round(low_lim, 3), True, "Tagesgang"
+                    pred = keep = soll
+                    reason = (f"Raum {_de(ist, 2)} °C{where}, Soll {_de(soll)} °C: {day_txt}. Die Ventile stehen "
+                              f"tiefer, der Boden lädt wieder")
+        if new_u < u_now and not refill:
             # nicht unter den Anschlag rechnen (der Rückweg würde nur länger), aber dadurch nie nach oben stellen
-            new_u = max(new_u, min(u_floor, u_now))
+            new_u = max(new_u, min(low_lim, u_now))
         outside = outside or keep < soll - tol or keep > soll + warm
         cold_danger = cold_danger or keep < soll - tol
         st.update({"mode": mode, "ist": round(ist, 2), "pred": round(pred, 2), "keep": round(keep, 2),
@@ -3731,24 +3889,30 @@ class Manager(BilanzMixin, LearnMixin):
             for v in valves:
                 if abs(pcts[v] - current[v]) < MIN_STEP_PCT and not (pcts[v] <= mins[v] + 0.1 or pcts[v] >= 99.9):
                     pcts[v] = current[v]
-        if (all(abs(pcts[v] - current[v]) < 0.5 for v in valves) and (outside or force) and not catch
+        # 0.7.2: stehen die Ventile unter der berechneten Haltestellung, darf ein zu kleiner Schritt ebenfalls nicht
+        # verfallen. Sonst bleibt der Raum auf Dauer ein Zehntel unter Soll stehen, weil die fehlenden zwei Punkte nie
+        # gefahren werden (lieber einen Punkt zu weit auf).
+        up_hold = refill and wf is not None and wf["hold"] is not None
+        if (all(abs(pcts[v] - current[v]) < 0.5 for v in valves) and (outside or force or up_hold) and not catch
                 and abs(new_u - u_now) > 1e-9):
             # außerhalb der Toleranz darf ein zu kleiner Schritt nicht verfallen: bis zum kleinsten Schritt weitergehen,
             # den ein Antrieb wirklich fährt. Sonst rechnet die Automatik jedes Mal dasselbe und bleibt stehen.
-            need_dir = 1 if new_u > u_now else -1
+            need_dir = 1 if (up_hold or new_u > u_now) else -1
             if (soll - ist) * need_dir < 0 and (soll - keep) * need_dir < 0:
                 need_dir = 0            # nie vom Soll weg: weder der Raum noch die Prognose verlangen diese Richtung
-            end = 1.0 if need_dir > 0 else u_floor
+            end = 1.0 if need_dir > 0 else low_lim
+            if up_hold:
+                end = min(1.0, new_u + HALT_STEP_OVER_U)
             u_try = new_u
             while need_dir and (end - u_try) * need_dir > 1e-6:
-                u_try = round(min(1.0, max(u_floor, u_try + 0.02 * need_dir)), 3)
+                u_try = round(min(1.0, max(low_lim, u_try + 0.02 * need_dir)), 3)
                 trial = plan(u_try)
                 if any(abs(trial[v] - current[v]) >= MIN_STEP_PCT for v in valves):
                     new_u, pcts = u_try, trial
                     break
             else:
                 trial = plan(end)       # bis zum Ende nichts Größeres: dann eben den kleinen Rest fahren
-                if need_dir and any(abs(trial[v] - current[v]) >= 0.5 for v in valves):
+                if need_dir and not up_hold and any(abs(trial[v] - current[v]) >= 0.5 for v in valves):
                     new_u, pcts = end, trial
         if all(abs(pcts[v] - current[v]) < 0.5 for v in valves):
             if catch:
@@ -3759,7 +3923,8 @@ class Manager(BilanzMixin, LearnMixin):
             tried = (dt_util.parse_datetime(st.get("over_block") or "") or now) > now
             tried = tried or all(current[v] >= 99.5 for v in valves)
             more = ("mehr geht nur über die Heizkurve" if tried
-                    else f"bleibt es {OVER_AFTER_MIN // 60} h zu kalt, wird trotzdem weiter geöffnet")
+                    else f"bleibt es zu kalt, wenn der letzte Schritt ganz im Raum angekommen ist "
+                         f"({self._over_settle_min(unit) // 60} h), wird trotzdem weiter geöffnet")
             if keep < soll - tol and all(curves[v].u(current[v]) >= 0.999 for v in valves):
                 return wait(f"{reason}. Ventile laut Kennlinie voll offen: {more}.", True)
             if dev > tol and all(current[v] <= mins[v] + 0.5 for v in valves):
@@ -3768,11 +3933,13 @@ class Manager(BilanzMixin, LearnMixin):
                 return wait(f"{reason}. Ventile laut Kennlinie voll offen, der Raum ist unter Soll: {more}.", True)
             return wait(f"{reason}. Bleibt bei {now_txt}.", not outside)
         direction = 1 if (new_u > u_now or (new_u == u_now and sum(pcts.values()) > sum(current.values()))) else -1
+        if refill:
+            direction = 1               # zur Haltestellung hinauf, auch wenn die Ventile anders verteilt standen
         cold_open = direction > 0 and dev < -tol
         # leichtes Überschwingen (bis +warm) nicht wegdrosseln: der Boden soll geladen bleiben. 0.6.11: auch keine
         # Vorhersage drosselt im warmen Band (18./19.12.: Trend +0,15 K/h bei +0,1 K → Zone zu, abends 21,6 °C).
         # Gedrosselt wird erst, wenn der Raum wirklich über +warm liegt.
-        if direction < 0 and not force and dev <= warm:
+        if direction < 0 and not force and not back_down and dev <= warm:
             return wait(f"{reason}. Im warmen Halteband bis +{_de(warm)} K: nicht drosseln, der Boden bleibt geladen.",
                         True)
         if pause and direction < 0:
@@ -3781,6 +3948,10 @@ class Manager(BilanzMixin, LearnMixin):
             reason = f"{reason}. Heizung macht gerade Warmwasser oder taut ab: der zu kalte Raum öffnet schon"
         if force:
             pass                        # Abfang oder Wächter: keine Wartezeit
+        elif refill or back_down:
+            if mins_since is not None and mins_since < WARM_REFILL_GAP_MIN:
+                return wait(f"{reason}. Wartet: letzte Änderung vor {mins_since} min, der nächste Schritt frühestens "
+                            f"nach {WARM_REFILL_GAP_MIN} min.", True)
         elif mode == "Modell":
             if cold_open:
                 gap = min(gap, COLD_STEP_MIN)
@@ -3842,6 +4013,139 @@ class Manager(BilanzMixin, LearnMixin):
         st["why"] = text
         self.log("Automatik", unit, f"{mode}: {text}",
                  before=" ".join(f"{current[v]:.0f}" for v in valves), after=" ".join(f"{sent[v]:.0f}" for v in valves))
+
+    def _dev_low(self, room: str, now: datetime) -> float | None:
+        """Lowest hourly mean of (room − Soll) in the last WARM_LOW_H hours, the running hour included."""
+        hour = int(now.timestamp() // 3600)
+        vals = []
+        for h in self.data["hist"][-(WARM_LOW_H + 6):]:
+            if int(h["t"]) < hour - WARM_LOW_H:
+                continue
+            t, s = (h.get("T") or {}).get(room), (h.get("S") or {}).get(room)
+            if t is not None and s is not None:
+                vals.append(float(t) - float(s))
+        cur = self.data.get("hist_cur") or {}
+        t, s = (cur.get("T") or {}).get(room), (cur.get("S") or {}).get(room)
+        if t and s and t[1] >= 3 and s[1]:
+            vals.append(t[0] / t[1] - s[0] / s[1])
+        return min(vals) if len(vals) >= WARM_LOW_MIN_H else None
+
+    def _open_mean(self, unit: str, now: datetime) -> float | None:
+        """Mean opening 0..1 of the room's valves over the last WARM_LOW_H hours (weighted by design flow)."""
+        valves = self.unit_valves(unit)
+        hour = int(now.timestamp() // 3600)
+        vals = []
+        for h in self.data["hist"][-(WARM_LOW_H + 6):]:
+            if int(h["t"]) < hour - WARM_LOW_H:
+                continue
+            pcts = {v: (h.get("p") or {}).get(str(v)) for v in valves}
+            if all(x is not None for x in pcts.values()):
+                vals.append(self._lk_opening(unit, pcts, cap=True))
+        cur = self._lk_opening(unit, cap=True)
+        if cur is not None:
+            vals.append(cur)
+        vals = [x for x in vals if x is not None]
+        return sum(vals) / len(vals) if len(vals) >= WARM_LOW_MIN_H else None
+
+    def _u_at(self, unit: str, plan: Any, want: float, up: bool = True) -> float | None:
+        """Smallest effect at which the valves of the room reach this opening (counted up to "fully open").
+
+        up: rounded upward, so the plan never lies just below what was asked for. The rule without a holding
+        position keeps its plain rounding: it was checked that way."""
+        top = self._lk_opening(unit, plan(1.0), cap=True)
+        if top is None:
+            return None
+        lo, hi = 0.0, 1.0
+        if want >= top:
+            lo = 1.0
+        for _ in range(16):
+            mid = (lo + hi) / 2.0
+            o = self._lk_opening(unit, plan(mid), cap=True)
+            if o is None:
+                return None
+            if o < want:
+                lo = mid
+            else:
+                hi = mid
+        if not up:
+            return round(hi, 3)
+        return min(1.0, math.ceil(hi * 1000 - 1e-6) / 1000)     # aufrunden: abgerundet läge der Plan knapp darunter
+
+    def _hold_u(self, unit: str, soll: float | None, plan: Any, now: datetime) -> float | None:
+        """Effect at which the valves stand at the calculated holding position. None while it is not known."""
+        try:
+            hold = self._lk_halt(unit, soll, now)["o"]
+            return None if hold is None else self._u_at(unit, plan, hold)
+        except Exception:  # noqa: BLE001 - ein Lerner darf die Automatik nie anhalten
+            _LOGGER.exception("Haltestellung")
+            return None
+
+    def _warm_floor(self, unit: str, room: str, dev: float, back: float, plan: Any,
+                    now: datetime, soll: float | None = None) -> dict[str, Any] | None:
+        """The opening this room is held at right now, as the lowest effect the valves may have (0.7.2).
+
+        With a holding position (learn.halt_*, from the last days): that position, corrected by what the last
+        24 hours say (learn.halt_want). It is the target in both directions: valves below it open again, valves
+        above it return once the room is at Soll.
+
+        Without one (the first days): the valves hold their mean opening of the last day, shifted by how the room
+        stood at its coolest point in that day. A high that was gone again at the coolest point is the daily swing
+        (sun, cooking, people): throttling against it only arrives hours later, when the room needs the heat. What
+        was still too warm at the coolest point is real surplus and is taken away; a room that dipped below Soll
+        gets a little more. A boost after a cold phase does not count as "mean opening": then the position the room
+        was last held at is the reference.
+
+        Openings count only up to "fully open" of the curve: more adds no heat.
+        Returns {"u": lowest effect, "o": opening wanted, "low": low of the last 24 h, "allow": opening below (+)
+        or above (−) the reference, "mean": mean opening, "hold": holding position or None, "n", "src", "run",
+        "ret"/"u_ret": opening and effect the valves return to from above, "sure": whether they may (the holding
+        position is measured at the Soll of now)} or None while there are not enough hourly values.
+        """
+        proven = self._lk_resp_gain(unit)
+        o_mean = self._open_mean(unit, now)
+        halt = self._lk_halt(unit, soll, now)
+        if halt["o"] is not None:
+            hold = halt["o"]
+            want = halt_want(hold, halt["run"], dev, halt["gain"], WARM_SHARE, WARM_FREE_K, WARM_PUSH_MAX_K)
+            # nach dem Aufheizen nicht unter das zurück, was die letzten 24 h verlangen: dort zählt ihr voller Wert.
+            # (Bad ELW am 31.12.: aus den Tagen gerechnet 53 %, in den letzten 24 h mit ganz offenem Ventil 0,4 K
+            # unter Soll.)
+            ret = want if halt["run"] is None else max(want, halt["run"])
+            u, u_ret = self._u_at(unit, plan, want), self._u_at(unit, plan, ret)
+            if u is None or u_ret is None:
+                return None
+            # Von oben zurück nur mit einer Haltestellung, die an der Wunschtemperatur von jetzt gemessen ist: die
+            # Mehrzahl ihrer Tage oder die letzten 24 h liefen an diesem Soll (oder die Formel nach Wetter entscheidet,
+            # sie rechnet das Soll selbst ein). Tage von einem anderen Soll sind mit einer festen Zahl umgerechnet, und
+            # die war in zwei von drei Fällen im Haus zu klein: Bad ELW am 30.12. um 18 Uhr (Soll am Vortag +0,5 K, der
+            # Raum gerade am Soll, V5 90 %): umgerechnet 54 %, die Tage am neuen Soll sagten danach 73 und 74 %, und
+            # am Tag darauf lag der Raum mit 90 % noch 0,5 K unter Soll. Thea am 31.12.: umgerechnet 60 und 64 %, danach
+            # 72 bis 74 %. Eine bewiesene Raumantwort hilft hier nicht: Bad ELW hatte sie. Untergrenze und Nachladen
+            # gelten weiter, sie wirken zur warmen Seite; über Soll drosselt die normale Regelung bis zur Untergrenze.
+            sure = ((halt["run"] is not None and halt["run_same"]) or halt["src"] == "Wetter"
+                    or halt["same"] * 2 > halt["n"])
+            return {"u": u, "low": None if halt["low"] is None else round(halt["low"], 2),
+                    "allow": round(hold - want, 3), "mean": None if o_mean is None else round(o_mean, 3),
+                    "o": round(want, 3), "hold": round(hold, 3), "n": halt["n"], "src": halt["src"],
+                    "run": None if halt["run"] is None else round(halt["run"], 3), "ret": round(ret, 3),
+                    "u_ret": u_ret, "sure": sure}
+        low = self._dev_low(room, now)
+        o_ref = self._lk_opening(unit, plan(back), cap=True)
+        if low is None or o_mean is None or o_ref is None:
+            return None
+        hot = max(0.0, dev - WARM_FREE_K)
+        if low >= 0:
+            surplus = max(min(max(0.0, dev), low), hot)
+        else:
+            surplus = hot if hot > 0 else max(low, -WARM_PUSH_MAX_K)
+        gain = max(WARM_GAIN_MIN, min(WARM_GAIN_MAX, WARM_GAIN_DEFAULT if proven is None else proven[0]))
+        allow = (WARM_SHARE if proven is None else WARM_SHARE_PROVEN) * surplus / gain
+        want = min(o_mean, o_ref) - allow
+        u = self._u_at(unit, plan, want, up=False)
+        if u is None:
+            return None
+        return {"u": u, "low": round(low, 2), "allow": round(allow, 3), "mean": round(o_mean, 3), "o": round(want, 3),
+                "hold": None, "n": 0, "src": None, "run": None, "ret": None, "u_ret": u, "sure": False}
 
     def _room_limit(self, slug: str) -> str | None:
         """'cold': all valves fully open and still too cold. 'warm': all at their minimum and still too warm."""
@@ -4063,7 +4367,8 @@ def _upgrade_header(path: str, header: list[str]) -> None:
         return
     with open(path, encoding="utf-8", newline="") as handle:
         first = handle.readline()
-        if first.rstrip("\r\n").split(";") == header:
+        was = first.lstrip("\ufeff").rstrip("\r\n").split(";")
+        if was == header:
             _HEADER_OK.add(mark)
             return
         rest = handle.read()
@@ -4072,7 +4377,15 @@ def _upgrade_header(path: str, header: list[str]) -> None:
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8", newline="") as handle:
         handle.write(line.getvalue())
-        handle.write(rest)
+        if header[: len(was)] == was:
+            handle.write(rest)              # der Normalfall: nur Spalten am Ende dazu, alte Zeilen bleiben, wie sie sind
+        else:
+            # 0.7.2: stehen die Spalten anders (sehr alte Datei), wandert jeder Wert unter seinen Namen. Sonst läse
+            # die App alte Zeilen unter falschen Überschriften.
+            at = {name: i for i, name in enumerate(was)}
+            writer = csv.writer(handle, delimiter=";")
+            for row in csv.reader(io.StringIO(rest), delimiter=";"):
+                writer.writerow([row[at[name]] if name in at and at[name] < len(row) else "" for name in header])
     os.replace(tmp, path)
     _HEADER_OK.add(mark)
 
@@ -4136,8 +4449,13 @@ def _hist_from_csv(path: str, tz, layout: dict[str, list[int]], close: dict[int,
                 continue
             hour = int(stamp.replace(tzinfo=tz).timestamp() // 3600)
             c = cells.setdefault(hour, {"n": 0, "nh": 0, "vl": 0.0, "out": [0.0, 0], "pv": [0.0, 0], "T": {}, "u": {},
-                                        "p": {}, "f": {}})
+                                        "p": {}, "f": {}, "Q": [0.0, 0], "w": [0.0, 0], "S": {}, "uv": {}, "air": {}})
             c["n"] += 1
+            for key, col in (("Q", "wp_waermeleistung"), ("w", "weiche")):      # 0.7.2: für die Kennlinie aus der Wärme
+                val = _num_de(get(row, col))
+                if val is not None:
+                    c[key][0] += val
+                    c[key][1] += 1
             flag = get(row, "app_heizbetrieb")
             heat = flag == "1" if flag in ("0", "1") else "heating" in get(row, "betrieb")
             vl = _num_de(get(row, "vorlauf"))
@@ -4155,6 +4473,13 @@ def _hist_from_csv(path: str, tz, layout: dict[str, list[int]], close: dict[int,
                     t = c["T"].setdefault(slug, [0.0, 0])
                     t[0] += ist
                     t[1] += 1
+                if get(row, f"{slug}_lueften") == "1":
+                    c["air"][slug] = c["air"].get(slug, 0) + 1
+                soll = _num_de(get(row, f"{slug}_soll"))
+                if soll is not None:
+                    t = c["S"].setdefault(slug, [0.0, 0])
+                    t[0] += soll
+                    t[1] += 1
                 us = []
                 for v in valves:
                     if get(row, f"V{v}_modus") == "knx":
@@ -4164,6 +4489,11 @@ def _hist_from_csv(path: str, tz, layout: dict[str, list[int]], close: dict[int,
                             t = c["p"].setdefault(str(v), [0.0, 0])
                             t[0] += p
                             t[1] += 1
+                            label = [_num_de(x) for x in get(row, f"V{v}_kennlinie").split("/")]
+                            if len(label) == 3 and None not in label:       # Wirkung nach der damals geltenden Kennlinie
+                                t = c["uv"].setdefault(str(v), [0.0, 0])
+                                t[0] += curve_shape(p, label[0], label[1], label[2])
+                                t[1] += 1
                         continue
                     pos = _num_de(get(row, f"V{v}_grad"))
                     if pos is not None:
@@ -4181,7 +4511,7 @@ def _hist_from_csv(path: str, tz, layout: dict[str, list[int]], close: dict[int,
         c = cells[hour]
         if c["n"] < 6:
             continue
-        out.append({
+        row_out = {
             "t": hour, "heat": round(c["nh"] / c["n"], 2),
             "vl": round(c["vl"] / c["nh"], 2) if c["nh"] else None,
             "out": c["out"][0] / c["out"][1] if c["out"][1] else None,
@@ -4190,5 +4520,14 @@ def _hist_from_csv(path: str, tz, layout: dict[str, list[int]], close: dict[int,
             "u": {k: round(v[0] / v[1], 3) for k, v in c["u"].items() if v[1]},
             "p": {k: round(v[0] / v[1], 1) for k, v in c["p"].items() if v[1] >= 6},
             "f": {k: round(v[0] / v[1], 3) for k, v in c["f"].items() if v[1] >= 6},
-        })
+            "S": {k: round(v[0] / v[1], 2) for k, v in c["S"].items() if v[1]},
+        }
+        for key, digits in (("Q", 0), ("w", 2)):
+            if c[key][1] >= 6:
+                row_out[key] = round(c[key][0] / c[key][1], digits)
+        if c["uv"]:
+            row_out["uv"] = {k: round(v[0] / v[1], 3) for k, v in c["uv"].items() if v[1] >= 6}
+        if c["air"]:
+            row_out["air"] = dict(c["air"])
+        out.append(row_out)
     return out

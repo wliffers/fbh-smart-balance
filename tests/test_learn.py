@@ -1,4 +1,5 @@
 """Lernkern 0.7.0 ohne Home Assistant: Prüfstand, Raumantwort, Kennlinie aus der Wärmemenge, Haltepunkt."""
+import math
 import random
 
 from custom_components.fbh_smart_balance import learn as L
@@ -128,10 +129,26 @@ def test_heat_curve_is_found_and_beats_the_believed_one():
     hours, q, units = _heat_hours(260)
     res = L.heat_learn(hours, q, units)
     assert res["ok"] and res["n"] == len([h for h in hours if not h["ww"]]) and res["days"] >= L.HEAT_MIN_DAYS
-    assert res["best"]["g"] == 1.0 and res["best"]["p0"] == 0.0 and res["best"]["p1"] in (70.0, 80.0), res
+    # kein Stellwert über 70 % in den Daten: ab wann "voll offen" gilt, bleibt darüber offen. Dann die vorsichtige
+    # Annahme (später voll), eine Gerade ab 0 %.
+    assert res["best"] == {"g": 1.0, "p0": 0.0, "p1": 100.0}, res
     assert res["r2"] > 0.7 and res["current"] < res["r2"] - 0.1 and res["none"] < res["current"]
     assert L.heat_switch(res, None)
     assert not L.heat_switch(res, dict(res["best"]))            # gilt schon: kein zweites Umschalten
+    # 0.7.2: was gilt, weicht nur einer klar besseren Kennlinie (gleich gute Formen wechseln sich sonst ab)
+    assert not L.heat_switch(res, {"p0": 0.0, "p1": 80.0, "g": 1.0})
+    assert L.heat_switch(res, {"p0": 0.0, "p1": 50.0, "g": 1.0})
+    # Daten bis 100 %, voll ab 60 %: die Gerade bis 60 gewinnt, nicht die vorsichtigste und nicht die früheste
+    hours2, q2, units2 = _heat_hours(260, true=(0.0, 60.0, 1.0), seed=5)
+    rnd = random.Random(9)
+    for h in hours2:
+        for v in q2:
+            if rnd.random() < 0.4:
+                h["p"][v] = rnd.choice([80, 90, 100])
+        heat = sum(q2[v] * L.shape(h["p"][v], 0.0, 60.0, 1.0) * (h["w"] - h["T"][v]) for v in q2)
+        h["Q"] = 40.0 * heat + 500 - 20 * h["out"] + rnd.gauss(0, 150.0)
+    res2 = L.heat_learn(hours2, q2, units2)
+    assert res2["best"] == {"g": 1.0, "p0": 0.0, "p1": 60.0}, res2
     assert "factors" not in res                                 # ein Faktor je Raum erklärt hier nichts zusätzlich
 
 
@@ -166,3 +183,217 @@ def test_holding_point_is_scored_against_the_plain_mean():
     for i in range(40):
         L.hold_add(flat, i * 12.0, 0.5 + rnd.gauss(0, 0.05), 1.0 + rnd.random(), rnd.random())
     assert not L.hold_view(flat)["better"]
+
+
+# ---------------------------------------------------------------- 0.7.2: Vorgeschichte
+
+
+def _recorded(days=12, gain=4.0, lag=6.0, noise=0.03, seed=3, air=None, gap=None):
+    """Five-minute samples of a room that answers every opening step with a ramp (gain K per 1.0, lag hours)."""
+    rnd = random.Random(seed)
+    steps, out, opening = [], [], 0.30
+    for i in range(days * 288):
+        t = 480000.0 + i / 12.0
+        if i and i % 96 == 0:                       # alle 8 h ein Schritt
+            new = 0.30 if opening > 0.4 else 0.55
+            steps.append((t, new - opening))
+            opening = new
+        temp = 21.0 + sum(d * gain * L.ramp(t - ts, lag) for ts, d in steps) + rnd.gauss(0, noise)
+        calm = not (air and air[0] <= i < air[1])
+        if gap and gap[0] <= i < gap[1]:
+            continue
+        out.append((t, opening, temp, calm))
+    return out
+
+
+def test_072_recorded_history_teaches_the_room_response():
+    res = L.resp_replay(_recorded())
+    state = res["state"]
+    assert res["checked"] >= 30 and len(state["rec"]) == res["checked"] and res["first"] == 480000.0
+    assert 3.0 < state["gain"]["6"] < 5.0, state["gain"]                  # wahr sind 4 K je 1,0 Öffnung nach 6 h
+    view = L.resp_view(state)
+    assert view["active"] and view["lag"] == 6 and view["mae"] < view["mae_base"], view
+    assert ("on" in [e for _, e in res["events"]]) and res["steps"] and res["steps"][-1][0] <= res["last"]
+    # dieselben Messpunkte einzeln nachgerechnet wie im Betrieb: dasselbe Ergebnis wie beim Lernen Schritt für Schritt
+    again = L.resp_replay(_recorded())
+    assert again["state"] == state
+    # Lüften rund um einen Schritt: er zählt nicht. Eine Lücke (Home Assistant stand): offene Vorhersagen verfallen
+    aired = L.resp_replay(_recorded(air=(96 - 20, 96 + 20)))
+    assert aired["checked"] == res["checked"] - 1
+    gapped = L.resp_replay(_recorded(gap=(2 * 96 + 10, 2 * 96 + 22)))
+    assert gapped["checked"] < res["checked"] and gapped["state"]["gain"].get("6") is not None
+    # ohne Schritte gibt es nichts zu lernen, und nichts geht kaputt
+    flat = L.resp_replay([(480000.0 + i / 12.0, 0.4, 21.0, True) for i in range(600)])
+    assert flat["checked"] == 0 and flat["state"]["rec"] == [] and L.resp_replay([])["state"] == L.resp_new()
+
+
+# ---------------------------------------------------------------- 0.7.2: Haltestellung aus den Tagen
+
+
+def _halt_hours(days=6, opening=0.40, low=-0.2, soll=22.0, out=8.0, w=32.0, t0=480000):
+    """Hourly values: the room swings around its mean and has its low at 6 o'clock of every day."""
+    import math
+    hours = []
+    for i in range(days * 24):
+        swing = 0.3 * (1 - math.cos(2 * math.pi * ((i % 24) - 6) / 24))        # 0 um 6 Uhr, +0,6 K um 18 Uhr
+        hours.append({"t": t0 + i, "T": soll + low + swing, "S": soll, "o": opening, "out": out, "w": w, "heat": 1.0})
+    return hours
+
+
+def test_072_a_day_becomes_a_measuring_point():
+    hours = _halt_hours()
+    day = hours[: 3 * 24 + 12]                                      # der Tag endet mittags
+    rec = L.halt_record(day)
+    # das Tief ist das kühlste Mittel über drei Stunden: 5, 6 und 7 Uhr
+    low3 = 21.8 + 2 * 0.3 * (1 - math.cos(2 * math.pi / 24)) / 3
+    assert rec["t"] % 24 == 6 and rec["o"] == 0.4 and abs(rec["T"] - low3) < 1e-3 and rec["S"] == 22.0
+    assert abs(rec["need"] - (22.0 - 8.0) / (32.0 - 22.0)) < 1e-3
+    # voll gerechnet hätten 0,4 + 0,19 K / 4 K das Tief aufs Soll gelegt; ein Tag zählt mit der Hälfte davon
+    full, half = 0.4 + (22.0 - low3) / 4.0, 0.4 + 0.5 * (22.0 - low3) / 4.0
+    assert abs(L.halt_est(rec, 22.0, 4.0, 1.0) - full) < 1e-4 and abs(L.halt_est(rec, 22.0, 4.0) - half) < 1e-4
+    assert L.HALT_SHARE == 0.5
+    # anderes Soll: nach oben 4 Punkte je 0,1 K (so viel hat das Haus gebraucht), nach unten mit der Raumantwort
+    assert abs(L.halt_est(rec, 22.5, 4.0) - (half + 0.5 / 2.5)) < 1e-4
+    assert abs(L.halt_est(rec, 21.5, 4.0) - (half - 0.5 / 4.0)) < 1e-4
+    assert abs(L.halt_est(rec, 22.5, 2.0) - (0.4 + 0.5 * (22.0 - low3) / 2.0 + 0.5 / 2.0)) < 1e-4   # reagiert der Raum schwächer: damit
+    assert abs(L.halt_est(rec, 25.0, 4.0) - (half + 1.5 / 2.5)) < 1e-4       # umgerechnet werden höchstens 1,5 K
+    far = dict(rec, T=19.0)
+    assert abs(L.halt_est(far, 22.0, 4.0, 1.0) - (0.4 + 1.0 / 4.0)) < 1e-6  # und vom Tief zählt höchstens 1 K
+    # der Stellwert zählt aus den Stunden vor dem Tief, nicht aus den letzten drei und nicht vom Rest des Tages
+    moved = [dict(h) for h in day]
+    low_t = rec["t"]
+    for h in moved:
+        if low_t - 2 <= h["t"] or h["t"] < low_t - 12:
+            h["o"] = 0.9
+    assert L.halt_record(moved)["o"] == 0.4
+    # eine einzelne kalte Stunde am Nachmittag (Tür offen) ist nicht das Tief
+    spike = [dict(h) for h in day]
+    for h in spike:
+        if h["t"] == low_t + 9:
+            h["T"] -= 1.0
+    assert L.halt_record(spike)["t"] == low_t and abs(L.halt_record(spike)["T"] - low3) < 1e-3
+    # Lüften um 5 Uhr: diese Stunde und die zwei danach zählen nicht. Das Tief liegt dann davor
+    aired = [dict(h, air=(h["t"] == low_t - 1)) for h in day]
+    got = L.halt_record(aired)
+    assert got["t"] == low_t - 3 and got["T"] > low3 + 0.05 and got["o"] == 0.4
+    # ohne den Ausschluss wäre der Schwanz nach dem Lüften das Tief geworden
+    tail = [dict(h) for h in day]
+    for h in tail:
+        if h["t"] in (low_t, low_t + 1):
+            h["T"] -= 0.8
+    assert L.halt_record(tail)["T"] < low3 - 0.4
+    assert L.halt_record([dict(h, air=(h["t"] == low_t - 1)) for h in tail])["T"] > low3
+    # Wunschtemperatur in den Stunden davor geändert, kaum Heizbetrieb, zu wenig Stunden: der Tag sagt nichts
+    changed = [dict(h) for h in day]
+    for h in changed:
+        if h["t"] >= low_t - 5:
+            h["S"] = 22.5
+    assert L.halt_record(changed) is None
+    assert L.halt_record([dict(h, heat=0.2) for h in day]) is None
+    assert L.halt_record(hours[:10]) is None and L.halt_record([]) is None
+    assert L.halt_record([dict(h, o=None) for h in day]) is None
+    assert L.halt_record([dict(h, air=(h["t"] % 3 == 0)) for h in day]) is None     # nur gelüftet: kein Fenster von 3 h
+
+
+def test_072_holding_position_is_the_median_of_the_days():
+    state = L.halt_new()
+    now = 480000 + 8 * 24
+    for day, (o, low) in enumerate([(0.40, -0.2), (0.42, -0.1), (0.80, 0.0), (0.44, 0.0), (0.46, 0.1)]):
+        assert L.halt_add(state, {"t": 480000 + day * 24 + 6, "o": o, "T": 22.0 + low, "S": 22.0, "need": 1.4}, 4.0) is None
+    # die letzten drei Tage sagen 0,80 · 0,44 · 0,4475. Der Ausreißer (Besuch, Fenster) verschiebt den Median nicht
+    tgt = L.halt_target(state["days"], 22.0, 4.0, now)
+    assert abs(tgt["o"] - 0.4475) < 1e-6 and tgt["n"] == 3 and abs(tgt["hi"] - 0.80) < 1e-6 and L.HALT_DAYS == 3
+    assert abs(L.halt_target(state["days"], 22.4, 4.0, now)["o"] - (0.4475 + 0.4 / 2.5)) < 1e-6     # neues Soll: sofort
+    assert abs(L.halt_target(state["days"], 21.6, 4.0, now)["o"] - (0.4475 - 0.4 / 4.0)) < 1e-6
+    assert L.halt_target(state["days"][:2], 22.0, 4.0, now) is None                  # zwei Tage sind zu wenig
+    assert L.halt_target(state["days"], 22.0, 4.0, now + 9 * 24) is None             # und alte Tage zählen nicht mehr
+    assert L.halt_add(state, dict(state["days"][-1]), 4.0) is None and len(state["days"]) == 5   # kein Tag doppelt
+    view = L.halt_view(state, 22.0, 4.0, now, need=1.4)
+    assert view["src"] == "Tage" and abs(view["o"] - 0.4475) < 1e-6 and not view["w"] and view["tage"] == 5
+    assert L.halt_view(None, 22.0, 4.0, now)["o"] is None and L.halt_view(state, None, 4.0, now)["o"] is None
+    # wie viele der drei Tage am Soll von jetzt gemessen sind (die anderen sind umgerechnet: eine Annahme)
+    assert tgt["same"] == 3 and view["same"] == 3 and L.halt_view(None, 22.0, 4.0, now)["same"] == 0
+    assert L.halt_target(state["days"], 22.4, 4.0, now)["same"] == 0 and L.halt_view(state, 22.04, 4.0, now)["same"] == 3
+    state["days"][-1]["S"] = 22.4
+    assert L.halt_target(state["days"], 22.4, 4.0, now)["same"] == 1 and L.halt_target(state["days"], 22.0, 4.0, now)["same"] == 2
+
+
+def test_072_the_last_24_hours_correct_the_target():
+    want = lambda run, dev: L.halt_want(0.45, run, dev, 4.0, 0.5, 0.7, 0.5)  # noqa: E731
+    assert want(None, 0.0) == 0.45                                   # sie sagen nichts: die Haltestellung gilt
+    assert abs(want(0.51, 0.0) - 0.48) < 1e-9                        # mehr nötig: die Hälfte davon sofort
+    assert abs(want(0.90, -0.2) - (0.45 + 0.5 * 0.5 / 4.0)) < 1e-9   # ... höchstens für 0,5 K (offenes Fenster über Nacht)
+    assert abs(want(0.35, 0.4) - 0.40) < 1e-9                        # weniger nötig: die Hälfte davon
+    assert abs(want(0.35, 0.1) - (0.45 - 0.5 * 0.1 / 4.0)) < 1e-9    # ... aber nur so weit der Raum jetzt über Soll liegt
+    assert want(0.35, 0.0) == 0.45 and want(0.35, -0.3) == 0.45
+    assert abs(want(None, 1.1) - (0.45 - 0.5 * 0.4 / 4.0)) < 1e-9    # ein Hoch über 0,7 K: der Teil darüber sofort
+    assert abs(want(0.51, 1.1) - (0.48 - 0.05)) < 1e-9 and abs(want(0.44, 1.1) - 0.40) < 1e-9
+
+
+def _day_map(r, days=16, start=0.35, share=0.5):
+    """Day after day: the valves stand where the app wants them, the room answers r times as strongly as assumed."""
+    gain, truth = 4.0, 0.45
+    state, w, lows = L.halt_new(), start, []
+    for d in range(days):
+        low = r * gain * (w - truth)                                 # Tagestief zum Soll
+        rec = {"t": 480000 + d * 24 + 6, "o": round(w, 4), "T": 22.0 + low, "S": 22.0, "need": None}
+        L.halt_add(state, rec, gain)
+        tgt = L.halt_target(state["days"], 22.0, gain, rec["t"] + 6)
+        hold = w if tgt is None else tgt["o"]
+        w = min(0.6, max(0.15, L.halt_want(hold, L.halt_est(rec, 22.0, gain, 1.0), low, gain, share, 0.7, 0.5)))
+        lows.append(low)
+    return lows
+
+
+def test_072_days_count_with_half_their_deviation_so_nothing_swings_up(monkeypatch):
+    """Wie stark ein Raum auf die Ventile reagiert, ist nur grob bekannt. Die Rechnung muss auch dann zur Ruhe
+    kommen, wenn er doppelt so stark reagiert wie angenommen."""
+    for r in (0.5, 1.0, 1.5, 2.0, 2.5):
+        for start in (0.35, 0.55):
+            lows = _day_map(r, start=start)
+            assert abs(lows[-1]) < 0.02 and max(abs(x) for x in lows[5:]) < 0.1, (r, start, lows)
+            assert abs(lows[1]) < abs(lows[0])                       # schon der zweite Tag liegt näher am Soll
+    # reagiert er wie angenommen, halbiert sich der Fehler jeden Tag
+    lows = _day_map(1.0)
+    assert all(abs(lows[i + 1] - lows[i] / 2) < 0.02 for i in range(4)), lows
+    # mit dem vollen Wert je Tag und der vollen Korrektur pendelt die Rechnung schon bei doppelter Reaktion
+    monkeypatch.setattr(L, "HALT_SHARE", 1.0)
+    swing = _day_map(2.0, share=1.0)
+    assert min(swing[8:]) < -0.15 and max(swing[8:]) > 0.15, swing
+
+
+def test_072_formula_with_flow_and_outside_must_prove_itself():
+    rnd = random.Random(8)
+
+    def feed(state, days, k=0.30, noise=0.01, start=0):
+        events = []
+        for d in range(start, start + days):
+            need = 1.1 + 0.5 * ((d * 7) % 10) / 10                   # das Wetter wechselt: Bedarf 1,1 bis 1,6
+            rec = {"t": 480000 + d * 24 + 6, "o": round(k * need + rnd.gauss(0, noise), 4), "T": 22.0, "S": 22.0,
+                   "need": need}
+            events.append(L.halt_add(state, rec, 4.0))
+        return events
+
+    state = L.halt_new()
+    events = feed(state, 40)
+    # die nötige Öffnung folgt hier dem Bedarf: die Formel trifft besser als der Median und entscheidet dann
+    assert "on" in events and state["w"]
+    sc = L.Score(state["score"])
+    assert sc.n >= L.SCORE_MIN_N and sc.mae < 0.5 * sc.mae_base
+    now = state["days"][-1]["t"] + 6
+    view = L.halt_view(state, 22.0, 4.0, now, need=1.6)
+    assert view["src"] == "Wetter" and abs(view["o"] - 0.30 * 1.6) < 0.03 and view["plain"] < view["o"]
+    assert L.halt_view(state, 22.0, 4.0, now, need=None)["src"] == "Tage"       # ohne Wetter von jetzt: der Median
+    assert abs(L.halt_weather(state["days"], 22.0, 3.2, 4.0, now) - 2 * L.halt_weather(state["days"], 22.0, 1.6, 4.0, now)) < 1e-9
+    # hängt die nötige Öffnung gar nicht am Bedarf, bleibt es beim Median
+    flat = L.halt_new()
+    for d in range(40):
+        need = 1.1 + 0.5 * ((d * 7) % 10) / 10
+        L.halt_add(flat, {"t": 480000 + d * 24 + 6, "o": round(0.45 + rnd.gauss(0, 0.01), 4), "T": 22.0, "S": 22.0,
+                          "need": need}, 4.0)
+    assert not flat["w"] and L.halt_view(flat, 22.0, 4.0, now, need=1.6)["src"] == "Tage"
+    # und eine Formel, die nicht mehr trifft, entscheidet nicht weiter
+    for d in range(40, 70):
+        L.halt_add(state, {"t": 480000 + d * 24 + 6, "o": 0.45, "T": 22.0, "S": 22.0,
+                           "need": 1.1 + 0.5 * ((d * 7) % 10) / 10}, 4.0)
+    assert not state["w"]

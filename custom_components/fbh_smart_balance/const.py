@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "fbh_smart_balance"
-VERSION = "0.7.1"
+VERSION = "0.7.2"
 
 CONF_VL = "vl_entity"
 CONF_OUTDOOR = "outdoor_entity"
@@ -94,6 +94,36 @@ OVER_PV_KW = 0.3            # ... mit so viel PV scheint die Sonne: dann beweist
 OVER_SUN_H = 4              # ... und so lange danach auch nicht
 OVER_BLOCK_H = 24           # ohne Wirkung: so lange kein neuer Versuch
 OVER_KEEP_DAYS = 14         # so lange gilt das gelernte "voll erst ab" als Untergrenze für neue Kennlinien
+# 0.7.2: Am 29.12. hielt der Versuch den verspäteten Anstieg nach dem vorigen Öffnen für seine Wirkung (ELW bis 90 %).
+OVER_SETTLE_MIN = 360       # Versuch erst, wenn der letzte Schritt so lange her ist (ohne gelernte Antwortzeit)
+OVER_SETTLE_LOW = 240       # ... mit gelernter Antwortzeit: diese, aber nie kürzer als das
+OVER_SETTLE_HIGH = 720      # ... und nie länger
+OVER_FLAT_K = 0.05          # ... und nur, wenn der Raum nicht schon so schnell steigt (K/h)
+OVER_PROOF_MIN = 60         # "mehr Öffnung hilft" frühestens so lange nach dem Schritt (ein Sprung am Fühler zählt nicht)
+# 0.7.2: Drosseln nach dem Tagestief. Ein Hoch, das am kühlsten Punkt der letzten 24 h wieder weg war, ist Tagesgang
+# (Sonne, Kochen, Bewohner). Dagegen zu drosseln wirkt erst Stunden später, wenn der Raum die Wärme braucht.
+# Die Ventile halten deshalb ihre mittlere Öffnung des letzten Tages, verschoben um das Tagestief. Das gilt, solange
+# ein Raum noch keine berechnete Haltestellung hat (siehe unten); WARM_SHARE_PROVEN, WARM_GAIN_MIN und WARM_REFILL_U
+# gelten nur dort.
+WARM_LOW_H = 24             # Tagestief über so viele Stunden
+WARM_LOW_MIN_H = 12         # ... mit mindestens so vielen Stundenwerten (sonst gilt die Regel noch nicht)
+WARM_FREE_K = 0.7           # so viel Hoch über Soll bleibt ohne Drosseln, darüber wird der Rest sofort gedrosselt
+WARM_SHARE = 0.5            # so viel des Überschusses wird über die Ventile weggenommen (Rest über die Grundstellung)
+WARM_SHARE_PROVEN = 0.7     # ... mit bewährter Raumantwort
+WARM_GAIN_DEFAULT = 4.0     # K je 1,0 Öffnung, solange die Raumantwort nicht bewährt ist
+WARM_GAIN_MIN = 2.5
+WARM_GAIN_MAX = 8.0
+WARM_PUSH_MAX_K = 0.5       # lag der Raum am kühlsten Punkt unter Soll: höchstens so viel davon wird ausgeglichen
+WARM_REFILL_U = 0.03        # so weit unter der Drosselgrenze wird wieder geöffnet (der Boden lädt nach)
+WARM_REFILL_GAP_MIN = 60    # ... frühestens so lange nach dem letzten Schritt
+# 0.7.2: Haltestellung. Aus den Tagen berechnet (learn.halt_*), Ziel in beide Richtungen. Mit ihr gelten WARM_FREE_K,
+# WARM_SHARE und WARM_PUSH_MAX_K für das, was die letzten 24 h an ihr korrigieren (learn.halt_want).
+HALT_RETURN_O = 0.03        # stehen die Ventile so viel Öffnung darüber und der Raum ist wieder am Soll, gehen sie zurück
+HALT_REFILL_O = 0.01        # stehen sie so viel darunter, öffnen sie wieder. Bewusst enger als nach oben: mit 0,02
+                            # blieb der Raum in der Nachrechnung auf Dauer 0,1 K unter Soll stehen
+HALT_RETURN_DEV_K = 0.05    # "am Soll" heißt: höchstens so weit darunter
+HALT_RETURN_TREND = 0.05    # ... und der Raum fällt nicht schneller als das (K/h)
+HALT_STEP_OVER_U = 0.08     # stehen sie darunter und der Schritt wäre kleiner als MIN_STEP_PCT: höchstens so weit darüber
 SHALLOW_MAX_H = 4           # flach drosseln nur so lange nach Beginn eines Sonnen-/Fremdwärme-Hochs; danach voll (Grundstellung zu hoch)
 MIN_STEP_PCT = 3.0         # kleiner als das wird ein Ventil nicht verfahren (schont die thermischen Antriebe)
 OVERSHOOT_LOOK_H = 3.0     # Trend so weit vorausgedacht, damit die Automatik vor dem Soll bremst

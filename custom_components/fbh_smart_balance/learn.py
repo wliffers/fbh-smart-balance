@@ -12,6 +12,7 @@ Home Assistant, damit sich alles einzeln testen lässt.
 """
 from __future__ import annotations
 
+from collections import deque
 from statistics import mean
 from typing import Any, Callable, Iterable, Sequence
 
@@ -262,6 +263,71 @@ def resp_view(state: dict[str, Any] | None) -> dict[str, Any]:
             "gain": gains.get(show) if show else None, "records": len(state.get("rec") or []), **sc.view()}
 
 
+RESP_HIST_LEN = 110         # Messpunkte Raumtemperatur im Arbeitsspeicher (gut 9 h bei 5 min)
+RESP_GAP_H = 0.34           # Lücke in den Messpunkten: wie nach einem Neustart neu ansetzen
+
+
+def _near(hist: Iterable[tuple[float, float, bool]], at_h: float) -> float | None:
+    """Room temperature around a time: mean of the quarter hour before it (the sensors step in 0.1 K)."""
+    vals = [x[1] for x in hist if at_h - 0.26 <= x[0] <= at_h + 0.01]
+    return sum(vals) / len(vals) if vals else None
+
+
+def resp_replay(samples: Iterable[tuple[float, float, float, bool]],
+                state: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Run recorded measurements through the room-response learner exactly as live operation does (0.7.2).
+
+    samples: (time in hours, opening 0..1, room temperature, calm) in time order, one per measurement. Every step
+    is predicted and checked on what came after it, so the record on new data means the same as in live operation.
+    Returns {"state", "steps", "checked", "events", "first", "last"}.
+    """
+    state = state or resp_new()
+    hist: deque = deque(maxlen=RESP_HIST_LEN)
+    steps: list[list[float]] = []
+    pends: list[tuple[float, float, float]] = []
+    reg: float | None = None
+    last_t: float | None = None
+    first_t: float | None = None
+    checked = 0
+    events: list[tuple[float, str]] = []
+    horizon = max(RESP_LAGS) + RESP_TREND_H + RESP_H + 1.0
+    for t_h, opening, temp, calm in samples:
+        if last_t is not None and (t_h - last_t > RESP_GAP_H or t_h < last_t):
+            hist.clear()                    # Home Assistant stand (oder die Uhr sprang): neu ansetzen wie nach einem Neustart
+            if t_h < last_t:
+                steps.clear()
+            pends.clear()
+            reg = None
+        last_t = t_h
+        first_t = t_h if first_t is None else first_t
+        hist.append((t_h, temp, bool(calm)))
+        if reg is None:
+            reg = opening
+        elif abs(opening - reg) >= RESP_MIN_STEP:
+            steps.append([round(t_h, 3), round(opening - reg, 4)])
+            reg = opening
+            t_now, t_before = _near(hist, t_h), _near(hist, t_h - RESP_TREND_H)
+            if t_now is not None and t_before is not None:
+                pends.append((t_h, t_now, (t_now - t_before) / RESP_TREND_H))
+        steps[:] = [x for x in steps if x[0] >= t_h - horizon]
+        for pend in list(pends):
+            if t_h < pend[0] + RESP_H:
+                continue
+            pends.remove(pend)
+            win = [x for x in hist if pend[0] - RESP_TREND_H - 0.05 <= x[0] <= pend[0] + RESP_H + 0.05]
+            t_end = _near(hist, pend[0] + RESP_H)
+            if (t_end is None or t_h > pend[0] + RESP_H + 0.5 or not win or not all(x[2] for x in win)
+                    or win[0][0] > pend[0] - RESP_TREND_H + 0.5):
+                continue                    # Lüften, Warmwasser, Lücke: der Schritt sagt nichts
+            y = t_end - pend[1] - RESP_H * pend[2]
+            xs = {lag: response_x([(x[0], x[1]) for x in steps], pend[0], lag) for lag in RESP_LAGS}
+            event = resp_add(state, pend[0], y, xs)
+            checked += 1
+            if event:
+                events.append((pend[0], event))
+    return {"state": state, "steps": steps, "checked": checked, "events": events, "first": first_t, "last": last_t}
+
+
 # ---------------------------------------------------------------- Kennlinie aus der Wärmemenge
 
 HEAT_P0 = (0.0, 10.0, 20.0)                         # Wirkung beginnt ab … %
@@ -272,6 +338,8 @@ HEAT_MIN_DAYS = 7.0
 HEAT_MARGIN = 0.03          # so viel Güte auf neuen Tagen muss eine Kennlinie besser sein als die bisherige
 HEAT_MIN_R2 = 0.30          # darunter erklärt auch die beste Kennlinie die Wärmeleistung nicht
 HEAT_TIE = 0.03             # innerhalb dieser Güte gewinnt die einfachere, vorsichtigere Kennlinie
+HEAT_LINE_TIE = 0.05        # 0.7.2: eine Gerade gilt, solange sie höchstens so viel schlechter erklärt als die beste Form
+HEAT_LINE_SAME = 0.005      # ... und unter gleich guten Geraden die mit dem spätesten „voll offen“ (lieber zu weit auf)
 HEAT_FACTOR_MIN = 0.5       # Faktor je Raum nur in dieser Spanne
 HEAT_FACTOR_MAX = 2.0
 
@@ -341,11 +409,23 @@ def heat_learn(hours: Sequence[dict[str, Any]], q: dict[int, float], units: dict
         res["why"] = "die Wärmeleistung lässt sich mit keiner Kennlinie rechnen"
         return res
     top = max(c[0] for c in cands)
-    # Die Daten trennen ähnliche Formen nicht (Dezember 2026: linear und gewölbt liegen 0,02 auseinander). Innerhalb
-    # der Unschärfe gewinnt deshalb die einfachste: gerade, ab 0 %, und so früh "voll offen" wie vertretbar.
-    near = [c for c in cands if c[0] >= top - HEAT_TIE]
-    best = min(near, key=lambda c: (abs(c[3] - 1.0), c[1], c[2]))
+    # Die Daten trennen die Form unterhalb von "voll offen" nicht: auf 368 Heizstunden bis 31.12.2026 lagen bauchig
+    # (0,51), gerade (0,49) und gewölbt (0,53) so dicht beieinander, dass mit jeder weiteren Woche eine andere vorn
+    # war. Was die Daten sicher zeigen, ist nur, ab wann mehr Öffnung keine Wärme mehr bringt. Deshalb gilt eine
+    # Gerade, solange sie nicht klar schlechter erklärt; unter gleich guten Geraden die, die später "voll offen"
+    # sagt (ein Ventil zu weit offen kostet nichts, eines zu früh für voll gehalten lässt einen Raum kalt).
+    lines = [c for c in cands if c[3] == 1.0 and c[0] >= top - HEAT_LINE_TIE]
+    if lines:
+        line_top = max(c[0] for c in lines)
+        p0 = min(c[1] for c in lines if c[0] >= line_top - HEAT_TIE)        # ab 0 %, solange das nicht klar schlechter ist
+        same = [c for c in lines if c[1] == p0]
+        p0_top = max(c[0] for c in same)
+        best = max((c for c in same if c[0] >= p0_top - HEAT_LINE_SAME), key=lambda c: c[2])
+    else:
+        near = [c for c in cands if c[0] >= top - HEAT_TIE]
+        best = min(near, key=lambda c: (abs(c[3] - 1.0), c[1], c[2]))
     res.update({"best": {"p0": best[1], "p1": best[2], "g": best[3]}, "r2": round(best[0], 3), "top": round(top, 3)})
+    res["cands"] = [[c[1], c[2], c[3], round(c[0], 3)] for c in cands]     # für den Vergleich mit der geltenden
     res["ok"] = best[0] >= HEAT_MIN_R2
     if not res["ok"]:
         res["why"] = f"auch die beste Kennlinie erklärt die Wärmeleistung kaum (Güte {best[0]:.2f})"
@@ -372,6 +452,13 @@ def heat_switch(res: dict[str, Any], active: dict[str, Any] | None) -> bool:
         return False
     if active and all(abs(active.get(k, -1) - res["best"][k]) < 1e-6 for k in ("p0", "p1", "g")):
         return False
+    if active:
+        # 0.7.2: was schon gilt, weicht nur einer klar besseren Kennlinie. Sonst wechselt die App zwischen Formen hin
+        # und her, die die Daten nicht trennen (und rechnet jedes Mal alle Grundstellungen um).
+        held = next((c[3] for c in res.get("cands") or []
+                     if all(abs(float(active.get(k, -1)) - c[i]) < 1e-6 for i, k in enumerate(("p0", "p1", "g")))), None)
+        if held is not None and res["r2"] < held + HEAT_MARGIN:
+            return False
     cur = res.get("current")
     return cur is None or res["r2"] >= cur + HEAT_MARGIN
 
@@ -410,3 +497,210 @@ def hold_view(state: dict[str, Any] | None) -> dict[str, Any]:
     state = state or hold_new()
     sc = Score(state.get("score"))
     return {"points": len(state.get("pts") or []), "better": sc.better(), **sc.view()}
+
+
+# ---------------------------------------------------------------- Haltestellung je Raum aus den Tagen (0.7.2)
+#
+# Jeder Tag liefert einen Messpunkt: wie weit die Ventile in den Stunden vor dem Tagestief offen waren und wo das
+# Tief lag. Mit der Raumantwort (K je Öffnung) wird daraus die Öffnung, die das Tief aufs Soll gelegt hätte. Aus
+# den letzten Tagen entsteht die Haltestellung: die Stellung, zu der die Ventile zurückkehren.
+#
+# Nachgerechnet am Protokoll vom 11. bis 31.12. (alle Räume): das Tagestief lässt sich aus der Stellung auf etwa
+# ±0,3 K vorhersagen, mehr gibt das Haus nicht her (Besuch, Lüften, Sonne, Nachbarräume). Und wie stark ein Raum
+# auf die Ventile reagiert, ist nur grob bekannt. Deshalb zählt jeder Tag mit HALT_SHARE seiner Abweichung: mit dem
+# vollen Wert schaukelt sich die Rechnung auf, sobald der Raum doppelt so stark reagiert wie angenommen.
+
+HALT_LAG_H = 9              # ohne bewährte Raumantwort: der Stellwert so vieler Stunden vor dem Tief zählt
+HALT_SKIP_H = 3             # die letzten Stunden vor dem Tief sind im Raum noch nicht angekommen
+HALT_MIN_HOURS = 18         # so viele Stundenwerte braucht ein Tag
+HALT_MIN_WINDOWS = 6        # ... und so viele Drei-Stunden-Fenster ohne Lücke und ohne Lüften
+HALT_AIR_AFTER_H = 2        # Lüften: diese Stunde und so viele danach zählen nicht für das Tief
+HALT_DAYS = 3               # Median über so viele Tage
+HALT_MIN_DAYS = 3           # darunter gibt es noch keine Haltestellung
+HALT_MAX_AGE_D = 8          # ältere Tage zählen nicht mehr
+HALT_KEEP = 30              # Tage im Speicher
+HALT_SOLL_SPAN = 0.05       # Soll in den Stunden vor dem Tief geändert: der Tag sagt nichts
+HALT_SHIFT_MAX_K = 1.0      # lag das Tief neben dem Soll des Tages: höchstens so viel davon zählt
+HALT_SHARE = 0.5            # ... und davon dieser Anteil
+HALT_SOLL_MAX_K = 1.5       # anderes Soll als an dem Tag: so weit wird höchstens umgerechnet (ganz, nicht anteilig)
+HALT_SOLL_UP_GAIN = 2.5     # ... nach oben mit so vielen K je 1,0 Öffnung, also 4 Punkte je 0,1 K. So viel haben die
+                            # Räume im Haus gebraucht (Thea 20 → 21 °C: 21 → über 60 %, ELW 21,5 → 22 °C: 23 → gut 40 %).
+                            # Nach unten gilt die vorsichtigere Raumantwort: lieber etwas zu weit offen.
+HALT_MIN_HEAT = 0.6         # Anteil Heizbetrieb in den Stunden vor dem Tief (sonst sagt der Stellwert nichts)
+HALT_W_MIN = 5              # Formel mit Vorlauf und Außentemperatur: ab so vielen Tagen sagt sie vorher
+HALT_W_DAYS = 10            # ... und nimmt höchstens so viele
+
+
+def halt_record(hours: Sequence[dict[str, Any]], lag_h: float = HALT_LAG_H) -> dict[str, Any] | None:
+    """The last 24 of these hours as a measuring point, or None if they say nothing.
+
+    hours: hourly values in time order, the last 24 are the day; before them at least lag + 3 hours.
+    Each {"t": hour, "T": room, "S": Soll, "o": opening 0..1, "out": outside, "w": Weiche, "heat": share heating,
+    "air": airing in this hour}.
+    The low is the coolest mean over three hours in a row: one cold hour (a door, the tail after airing) is not
+    the state the room was held at. Hours with airing and the two after them do not count.
+    Returns {"t": middle hour of the low, "o": opening before it, "T": temperature at the low, "S": Soll then,
+    "need": (Soll − outside) / (Weiche − Soll) in the hours before}.
+    """
+    if not hours:
+        return None
+    end = int(hours[-1]["t"])
+    by_t = {int(h["t"]): h for h in hours}
+    aired: set[int] = set()
+    for h in hours:
+        if h.get("air"):
+            aired.update(range(int(h["t"]), int(h["t"]) + HALT_AIR_AFTER_H + 1))
+
+    def val(t: int) -> tuple[float, float] | None:
+        h = by_t.get(t)
+        if h is None or h.get("T") is None or h.get("S") is None or t in aired:
+            return None
+        return float(h["T"]), float(h["S"])
+
+    have = sum(1 for t in range(end - 23, end + 1)
+               if by_t.get(t) is not None and by_t[t].get("T") is not None and by_t[t].get("S") is not None)
+    if have < HALT_MIN_HOURS:
+        return None
+    lows = []
+    for t in range(end - 22, end):                  # Mitte des Fensters, das Fenster liegt ganz im Tag
+        three = [val(t - 1), val(t), val(t + 1)]
+        if None in three:
+            continue
+        lows.append((mean(x[0] - x[1] for x in three), t, mean(x[0] for x in three), three[1][1]))  # type: ignore[index]
+    if len(lows) < HALT_MIN_WINDOWS:
+        return None
+    _, t_low, temp, soll = min(lows)
+    lag = int(round(lag_h))
+    before = [by_t.get(t) for t in range(t_low - lag - HALT_SKIP_H, t_low - HALT_SKIP_H + 1)]
+    opens = [h["o"] for h in before if h is not None and h.get("o") is not None]
+    if len(opens) < 0.7 * len(before):
+        return None
+    lead = [by_t.get(t) for t in range(t_low - lag - HALT_SKIP_H, t_low + 2)]
+    solls = [h["S"] for h in lead if h is not None and h.get("S") is not None]
+    if not solls or max(solls) - min(solls) > HALT_SOLL_SPAN:
+        return None                             # Wunschtemperatur geändert: der Raum war noch auf dem Weg
+    heat = [h["heat"] for h in lead if h is not None and h.get("heat") is not None]
+    if heat and mean(heat) < HALT_MIN_HEAT:
+        return None
+    outs = [h["out"] for h in lead if h is not None and h.get("out") is not None]
+    ws = [h["w"] for h in lead if h is not None and h.get("w") is not None]
+    need = None
+    if outs and ws and mean(ws) - soll >= 2.0:
+        need = (soll - mean(outs)) / (mean(ws) - soll)
+    return {"t": t_low, "o": round(mean(opens), 4), "T": round(temp, 3), "S": round(soll, 2),
+            "need": None if need is None else round(need, 4)}
+
+
+def halt_est(rec: dict[str, Any], soll: float, gain: float, share: float | None = None) -> float:
+    """Opening this measuring point asks for at soll (gain: K per 1.0 opening).
+
+    Two parts. How far the low lay beside the Soll of that day: with share (1.0 = the opening that would have put
+    the low exactly at Soll if the room reacts as assumed; the days count with HALT_SHARE, see above). And a Soll
+    of now that differs from the Soll of that day: in full, that is a new target and not a measuring error.
+    """
+    share = HALT_SHARE if share is None else share
+    own = max(-HALT_SHIFT_MAX_K, min(HALT_SHIFT_MAX_K, float(rec["S"]) - float(rec["T"])))
+    other = max(-HALT_SOLL_MAX_K, min(HALT_SOLL_MAX_K, soll - float(rec["S"])))
+    return float(rec["o"]) + share * own / gain + other / (min(gain, HALT_SOLL_UP_GAIN) if other > 0 else gain)
+
+
+def _median(vals: Sequence[float]) -> float:
+    ordered = sorted(vals)
+    mid = len(ordered) // 2
+    return ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+def halt_target(days: Sequence[dict[str, Any]], soll: float, gain: float, now_h: float) -> dict[str, Any] | None:
+    """Holding position from the last days: the median of what each day says, converted to the Soll of now."""
+    use = [d for d in days if now_h - float(d["t"]) <= HALT_MAX_AGE_D * 24][-HALT_DAYS:]
+    if len(use) < HALT_MIN_DAYS:
+        return None
+    ests = [halt_est(d, soll, gain) for d in use]
+    same = sum(1 for d in use if abs(float(d["S"]) - soll) <= HALT_SOLL_SPAN)     # am Soll von jetzt gemessen
+    return {"o": _median(ests), "n": len(use), "lo": min(ests), "hi": max(ests), "same": same}
+
+
+def halt_weather(days: Sequence[dict[str, Any]], soll: float, need: float | None, gain: float,
+                 now_h: float) -> float | None:
+    """The same from flow and outside temperature: opening = k × need, need = (Soll − outside) / (Weiche − Soll).
+
+    k is what the last days say (each at its own Soll and weather). One parameter, fixed by the physics of the
+    heat balance: twice the need, twice the opening. None without enough days or without the weather of now.
+    """
+    if need is None or need <= 0:
+        return None
+    use = [d for d in days if d.get("need") and d["need"] > 0 and now_h - float(d["t"]) <= 3 * HALT_MAX_AGE_D * 24]
+    use = use[-HALT_W_DAYS:]
+    if len(use) < HALT_W_MIN:
+        return None
+    return _median([halt_est(d, float(d["S"]), gain) / d["need"] for d in use]) * need
+
+
+def halt_want(hold: float, run: float | None, dev: float, gain: float, share: float, free_k: float,
+              push_max_k: float) -> float:
+    """Opening the valves should have right now.
+
+    hold: holding position from the days. run: what the last 24 hours ask for (halt_est with share 1.0), None if
+    they say nothing. dev: room − Soll now.
+    The last 24 hours correct the holding position at once, with share of the difference: more opening if the low
+    lay under Soll (at most push_max_k of it), less if it lay above, and then only as far as the room is above
+    Soll right now. A high above free_k: its part above is taken away at once, with the same share.
+    """
+    hot = share * max(0.0, dev - free_k) / gain
+    if run is None:
+        return hold - hot
+    if run >= hold:
+        return hold + share * min(run - hold, push_max_k / gain) - hot
+    return hold - max(share * min(hold - run, max(0.0, dev) / gain), hot)
+
+
+def halt_new() -> dict[str, Any]:
+    return {"days": [], "score": [], "w": False}
+
+
+def halt_add(state: dict[str, Any], rec: dict[str, Any], gain: float) -> str | None:
+    """A new day. First both predictions are checked against it (they have not seen it), then it is learned.
+
+    Returns "on"/"off" when the formula with flow and outside temperature starts or stops deciding.
+    """
+    if state["days"] and int(rec["t"]) <= int(state["days"][-1]["t"]):
+        return None
+    truth = halt_est(rec, float(rec["S"]), gain)
+    plain = halt_target(state["days"], float(rec["S"]), gain, float(rec["t"]))
+    formula = halt_weather(state["days"], float(rec["S"]), rec.get("need"), gain, float(rec["t"]))
+    if plain is not None and formula is not None:
+        sc = Score(state.get("score"))
+        sc.add(float(rec["t"]), truth - formula, truth - plain["o"])
+        state["score"] = sc.as_list()
+    state["days"].append(dict(rec))
+    del state["days"][:-HALT_KEEP]
+    sc = Score(state.get("score"))
+    was = bool(state.get("w"))
+    state["w"] = (not sc.worse()) if was else sc.better()
+    return None if state["w"] == was else ("on" if state["w"] else "off")
+
+
+def halt_view(state: dict[str, Any] | None, soll: float | None, gain: float, now_h: float,
+              need: float | None = None) -> dict[str, Any]:
+    """What holds now: {"o": opening or None, "n": days, "same": how many of them were measured at the Soll of now,
+    "src": "Tage"/"Wetter", "plain", "formula", score …}."""
+    state = state or halt_new()
+    sc = Score(state.get("score"))
+    score = sc.view()
+    out: dict[str, Any] = {"o": None, "n": 0, "same": 0, "src": None, "plain": None, "formula": None,
+                           "w": bool(state.get("w")),
+                           "tage": len(state["days"]), "last": state["days"][-1] if state["days"] else None,
+                           "checked": score["n"], "mae": score["mae"], "mae_base": score["mae_base"]}
+    if soll is None:
+        return out
+    plain = halt_target(state["days"], soll, gain, now_h)
+    if plain is None:
+        return out
+    formula = halt_weather(state["days"], soll, need, gain, now_h)
+    out.update({"plain": plain["o"], "formula": formula, "n": plain["n"], "same": plain["same"], "lo": plain["lo"],
+                "hi": plain["hi"]})
+    if state.get("w") and formula is not None:
+        out.update({"o": formula, "src": "Wetter"})
+    else:
+        out.update({"o": plain["o"], "src": "Tage"})
+    return out

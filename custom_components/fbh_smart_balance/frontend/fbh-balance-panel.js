@@ -49,13 +49,39 @@ const fmtStamp = new Intl.DateTimeFormat("de-DE", { day: "2-digit", month: "2-di
 const POLL_MS = 30000;
 // Energie: ab 100 kWh ohne Nachkommastelle, mit Tausenderpunkt
 const kwh = (v) => (v === null || v === undefined ? "–" : v >= 100 ? Math.round(v).toLocaleString("de-DE") : num(v, 1));
+
+// Hausnetz im Reiter Bilanz (0.7.2): sechs Achsen im Uhrzeigersinn ab oben, außen ist besser.
+// Feld der Beschriftung je Achse: links, oben, Breite (in einer Fläche von 326 x 306), Ausrichtung
+const NET_W = 326, NET_H = 306, NET_CX = 163, NET_CY = 152, NET_R = 90;
+const NET_AXES = [
+  ["Arbeitszahl", 108, 2, 110, "center"], ["Vom Dach", 250, 85, 76, "left"], ["Nie zu kalt", 250, 175, 76, "left"],
+  ["Nicht zu warm", 108, 258, 110, "center"], ["Ventilruhe", 0, 175, 76, "right"], ["Wenig Takten", 0, 85, 76, "right"],
+];
+const NET_SHORT = { "1d": "heute", "7d": "7 Tage", "30d": "30 Tage" };
+const none = (v) => v === null || v === undefined || Number.isNaN(v);
+// Punkt auf Achse i bei pct Prozent der Länge. Unter 4 % bleibt ein kleiner Rest sichtbar, damit die Fläche nicht verschwindet
+const netPoint = (i, pct) => {
+  const a = ((-90 + 60 * i) * Math.PI) / 180, r = (NET_R * Math.max(4, none(pct) ? 0 : pct)) / 100;
+  return [NET_CX + r * Math.cos(a), NET_CY + r * Math.sin(a)];
+};
+const netPoly = (vals) => vals.map((v, i) => netPoint(i, v).map((n) => n.toFixed(1)).join(",")).join(" ");
+// Wert einer Achse als Text. Zählwerte: heute ganze Zahl, je Tag unter 10 mit einer Nachkommastelle
+const netVal = (i, n) => {
+  const v = n && n.vals;
+  if (!v) return "–";
+  if (i === 0) return none(v.az) ? "–" : num(v.az, 1);
+  if (i < 4) { const x = [v.pv, v.kalt, v.warm][i - 1]; return none(x) ? "–" : `${Math.round(x)} %`; }
+  const x = i === 4 ? v.steps : v.starts;
+  return none(x) ? "–" : !n.je_tag || x >= 10 ? String(Math.round(x)) : num(x, 1);
+};
+const netHours = (h) => `${h >= 20 ? Math.round(h) : num(h, 1)} h`;
 const trendArrow = (t) => (t === null || t === undefined ? "" : t > 0.03 ? "↗" : t < -0.03 ? "↘" : "→");
 
 class FbhBalancePanel extends HTMLElement {
   constructor() {
     super();
     this.attachShadow({ mode: "open" });
-    this._s = { data: null, view: "home", room: null, layout: "auto", range: 7, note: "", error: "", tab: "rooms", win: {}, bmode: "1d" };
+    this._s = { data: null, view: "home", room: null, layout: "auto", range: 7, note: "", error: "", tab: "rooms", win: {}, bmode: "1d", baxis: 3 };
     try { this._s.layout = localStorage.getItem("fbh_balance_layout") || "auto"; } catch (e) { /* ignore */ }
     // Gerüst einmal: das Stylesheet wird nicht bei jeder Aktualisierung neu eingelesen, nur der Inhalt wechselt
     this.shadowRoot.innerHTML = `<style>${CSS}</style><div class="wrap"></div>`;
@@ -108,6 +134,8 @@ class FbhBalancePanel extends HTMLElement {
     this._gen += 1;                     // Antworten, die jetzt noch kommen, gehören zur alten Sitzung
     this._open = 0;                     // und halten die erste Abfrage nach dem Wiederöffnen nicht auf
     if (this._ro) this._ro.disconnect();
+    if (this._netRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(this._netRaf);
+    this._netRaf = 0;
   }
 
   // Abfragen nur, solange das Panel zu sehen ist. Die Heizung misst und regelt unabhängig davon weiter.
@@ -233,6 +261,7 @@ class FbhBalancePanel extends HTMLElement {
     else if (a === "air-yes") { s.confirm = null; this._call("end_air", { room: v }); }
     else if (a === "range") { s.range = Number(v); this._render(); }
     else if (a === "bmode") { s.bmode = v; this._render(); }
+    else if (a === "baxis") { s.baxis = Number(v); this._render(); }
     else if (a === "export") this._download();
     else if (a === "note-save") { const t = s.note; s.note = ""; if (t.trim()) this._call("note", { text: t }); else this._render(); }
   }
@@ -508,7 +537,114 @@ class FbhBalancePanel extends HTMLElement {
         <div class="bz-bars"><div class="ref" style="bottom:${Math.round(ref * px)}px"></div><div class="cols" style="gap:${m.bars.length > 20 ? 3 : m.bars.length > 10 ? 4 : 10}px">${bars}</div></div>
         <div class="bz-x fine">${m.x.map((t) => `<span>${esc(t)}</span>`).join("")}</div>
       </div>`;
-    return `${head}${one}${two}`;
+    return `${head}${this._netCard(all, s.bmode)}${one}${two}`;
+  }
+
+  // Hausnetz (0.7.2): wie gut das Haus heizt, auf sechs Achsen. Tippen auf eine Achse erklärt sie darunter.
+  _netCard(all, mode) {
+    const s = this._s;
+    const m = all[mode];
+    const n = m && m.net;
+    if (!n || !Array.isArray(n.pct) || n.pct.length !== 6 || !n.vals) { this._netTo = null; return ""; }
+    const sel = Number.isInteger(s.baxis) && s.baxis >= 0 && s.baxis < 6 ? s.baxis : 3;
+    const refId = mode === "1d" ? "7d" : "1d";
+    const inNet = (x) => (none(x) ? 0 : clamp(x, 0, 100));
+    const refNet = all[refId] && all[refId].net;
+    const ref = refNet && Array.isArray(refNet.pct) && refNet.pct.length === 6 ? refNet.pct.map(inNet) : null;
+    const pct = n.pct.map(inNet);
+    this._netTo = { pct, sel };
+    const pts = pct.map((x, i) => netPoint(i, x));
+    const hex = (r) => netPoly([r, r, r, r, r, r]);
+    const spokes = pct.map((_, i) => { const e = netPoint(i, 100); return `<line class="ring" x1="${NET_CX}" y1="${NET_CY}" x2="${e[0].toFixed(1)}" y2="${e[1].toFixed(1)}"></line>`; }).join("");
+    const labels = NET_AXES.map(([name, x, y, w, al], i) => `<button class="bz-ax${i === sel ? " on" : ""}" data-a="baxis" data-v="${i}" aria-pressed="${i === sel ? "true" : "false"}" style="left:${((100 * x) / NET_W).toFixed(2)}%;top:${((100 * y) / NET_H).toFixed(2)}%;width:${((100 * w) / NET_W).toFixed(2)}%;text-align:${al};align-items:${al === "center" ? "center" : al === "left" ? "flex-start" : "flex-end"}"><span>${name}</span><b>${netVal(i, n)}</b></button>`).join("");
+    const aria = `Netz mit sechs Achsen für ${NET_SHORT[mode]}, außen ist besser: ${NET_AXES.map((a, i) => `${a[0]} ${netVal(i, n)}`).join(", ")}`;
+    const sk = n.skala || {};
+    const band = Array.isArray(n.band) && n.band.length === 2 ? n.band : null;
+    const pair = (x) => (Array.isArray(x) && x.length === 2 ? `Mitte ${num(x[0], 0)} · außen ${num(x[1], 0)}` : "");
+    const scale = [pair(sk.az), "Mitte 0 % · außen 100 %", "Mitte 0 % · außen 100 %", "Mitte 0 % · außen 100 %", pair(sk.steps), pair(sk.starts)][sel];
+    const unit = ["kWh Wärme je kWh Strom", "des Heizstroms",
+      `der Raumstunden nicht unter Soll${band ? ` (−${num(band[0], 1)} K)` : ""}`, `der Raumstunden nicht über Soll${band ? ` (+${num(band[1], 1)} K)` : ""}`,
+      n.je_tag ? "Stellschritte je Tag" : "Stellschritte heute", n.je_tag ? "Verdichterstarts je Tag" : "Verdichterstarts heute"][sel];
+    const cells = ["1d", "7d", "30d"].map((k) => `<div class="${k === mode ? "on" : ""}"><span>${NET_SHORT[k]}</span><b>${netVal(sel, all[k] && all[k].net)}</b></div>`).join("");
+    return `<div class="card">
+        <div class="line"><div class="t">Wie gut heizt das Haus</div><div class="fine">${esc(m.range)}</div></div>
+        <div class="bz-net">
+          <svg viewBox="0 0 ${NET_W} ${NET_H}" role="img" aria-label="${esc(aria)}">
+            <polygon class="ring" points="${hex(25)}"></polygon><polygon class="ring" points="${hex(50)}"></polygon><polygon class="ring" points="${hex(75)}"></polygon><polygon class="ring out" points="${hex(100)}"></polygon>
+            ${spokes}
+            ${ref ? `<polygon class="ref" points="${netPoly(ref)}"></polygon>` : ""}
+            <polygon class="now" points="${netPoly(pct)}"></polygon>
+            ${pts.map((q) => `<circle class="dot" cx="${q[0].toFixed(1)}" cy="${q[1].toFixed(1)}" r="4"></circle>`).join("")}
+            <circle class="pulse" cx="${pts[sel][0].toFixed(1)}" cy="${pts[sel][1].toFixed(1)}" r="7"></circle>
+            <circle class="sel" cx="${pts[sel][0].toFixed(1)}" cy="${pts[sel][1].toFixed(1)}" r="6"></circle>
+          </svg>
+          ${labels}
+        </div>
+        <div class="bz-netleg fine"><span><i class="now"></i>${NET_SHORT[mode]}</span>${ref ? `<span><i class="ref"></i>${NET_SHORT[refId]}</span>` : ""}<span class="r">außen = besser</span></div>
+        <div class="bz-netd">
+          <div class="line"><div class="t">${NET_AXES[sel][0]}</div><div class="fine">${scale}</div></div>
+          <div class="bz-nbig"><b>${netVal(sel, n)}</b><span class="fine">${unit}</span></div>
+          <div class="bz-ncells">${cells}</div>
+          <div class="bz-nnote">${this._netNote(sel, m, n)}</div>
+        </div>
+      </div>`;
+  }
+
+  // ein Satz zur gewählten Achse, nur aus gezählten Werten
+  _netNote(i, m, n) {
+    const v = n.vals, top = n.top || {}, tage = n.tage || {};
+    const list = (rows, f) => (rows || []).map(([name, x]) => `${esc(name)} ${f(x)}`).join(", ");
+    const part = (have) => (n.je_tag && Number.isFinite(have) && have < tage.want ? ` Gezählt an ${have} von ${tage.want} Tagen.` : "");
+    if (i === 0) {
+      if (none(v.az)) return "Für die Arbeitszahl fehlen noch Strom oder Wärmemenge.";
+      return `${kwh(m.heat)} kWh Wärme aus ${kwh(m.power)} kWh Strom${none(n.aussen) ? "" : `, außen im Mittel ${num(n.aussen, 1)} °C`}.`;
+    }
+    if (i === 1) return none(v.pv) ? "Noch kein Heizstrom gezählt." : `${kwh(m.pv)} von ${kwh(m.power)} kWh Heizstrom kamen vom Dach, der Rest aus dem Netz.`;
+    if (i === 2 || i === 3) {
+      if (none(i === 2 ? v.kalt : v.warm)) return "Noch keine Messpunkte mit Automatik.";
+      const rows = i === 2 ? top.kalt : top.warm, side = i === 2 ? "unter" : "über";
+      return (rows && rows.length ? `Am längsten ${side} Soll: ${list(rows, netHours)}.` : `Kein Raum war ${side} Soll.`) + part(tage.u);
+    }
+    if (i === 4) {
+      if (none(v.steps)) return "Noch keine Stellschritte gezählt.";
+      return (top.steps && top.steps.length ? `Die meisten Schritte der Automatik: ${list(top.steps, (x) => String(x))}.` : "Die Automatik hat kein Ventil verstellt.") + part(tage.u);
+    }
+    if (none(v.starts)) return "Die Starts des Verdichters sind noch nicht gezählt.";
+    return (none(n.run_h) ? "" : `Laufzeit ${n.je_tag ? "im Mittel" : "heute"} ${num(n.run_h, 1)} h${n.je_tag ? " je Tag" : ""}.`) + part(tage.c);
+  }
+
+  // Hausnetz: nach einem Wechsel wandert die Fläche in 450 ms zu den neuen Werten. Die Seite wird dafür nicht neu
+  // aufgebaut, nur die Fläche und ihre Punkte. Ohne Bewegung (Systemeinstellung) stehen die neuen Werte sofort.
+  _netMorph() {
+    if (this._netRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(this._netRaf);
+    this._netRaf = 0;
+    const box = this.shadowRoot.querySelector(".bz-net");
+    const goal = this._netTo;
+    if (!box || !goal) { this._netShown = null; return; }
+    const from = this._netShown, to = goal.pct;
+    const still = typeof requestAnimationFrame !== "function" || typeof performance === "undefined"
+      || (typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches);
+    if (!from || still || from.every((x, i) => Math.abs(x - to[i]) < 0.5)) { this._netShown = to.slice(); return; }
+    const poly = box.querySelector("polygon.now"), dots = box.querySelectorAll("circle.dot");
+    const marks = [box.querySelector("circle.sel"), box.querySelector("circle.pulse")];
+    if (!poly) { this._netShown = to.slice(); return; }
+    const draw = (vals) => {
+      const pts = vals.map((x, i) => netPoint(i, x));
+      poly.setAttribute("points", pts.map((q) => `${q[0].toFixed(1)},${q[1].toFixed(1)}`).join(" "));
+      dots.forEach((c, i) => { c.setAttribute("cx", pts[i][0].toFixed(1)); c.setAttribute("cy", pts[i][1].toFixed(1)); });
+      for (const c of marks) if (c) { c.setAttribute("cx", pts[goal.sel][0].toFixed(1)); c.setAttribute("cy", pts[goal.sel][1].toFixed(1)); }
+    };
+    const t0 = performance.now();
+    const step = (t) => {
+      this._netRaf = 0;
+      if (!poly.isConnected) return;
+      const k = clamp((t - t0) / 450, 0, 1), e = 1 - Math.pow(1 - k, 3);
+      this._netShown = from.map((x, i) => x + (to[i] - x) * e);
+      draw(this._netShown);
+      if (k < 1) this._netRaf = requestAnimationFrame(step);
+    };
+    draw(from);                         // sofort auf den alten Stand, sonst stünden die neuen Werte einen Moment lang schon da
+    this._netRaf = requestAnimationFrame(step);
   }
 
   // Lernstand (0.7.0): was schon entscheidet und was noch mitläuft
@@ -518,10 +654,23 @@ class FbhBalancePanel extends HTMLElement {
     const tag = (on) => `<span class="chipst"${on ? ' style="border-color:var(--ok);color:var(--ok);font-weight:600"' : ""}>${on ? "entscheidet" : "lernt"}</span>`;
     const h = L.heat;
     const hs = h.active ? h.curve : h.best ? `${h.best} · Güte ${num(h.r2, 2)}` : `${h.n} von ${h.need_n} Heizstunden`;
+    // 0.7.2: berechnete Haltestellung je Raum (Öffnung, bei der das Tagestief am Soll liegt) und das Tief der letzten 24 h
+    const halt = (x) => {
+      if (!x) return "";
+      if (x.pct === null || x.pct === undefined) return `Haltestellung: ${x.tage} von 3 Tagen`;
+      const low = x.low === null || x.low === undefined ? "" : ` · Tagestief ${x.low > 0 ? "+" : x.low < 0 ? "−" : "±"}${num(Math.abs(x.low))} K`;
+      if (x.reach === "min") return `Haltestellung unter dem Mindest-Stellwert (${x.min} %)${low}`;
+      if (x.reach === "max") return `Haltestellung über voll offen (${x.max} %)${low}`;
+      const now = x.jetzt === null || x.jetzt === undefined ? "" : ` · jetzt ${x.jetzt} %`;
+      // Tage von einem anderen Soll sind umgerechnet (4 Punkte je 0,1 K nach oben): solange sie die Mehrzahl sind, steht es dabei
+      const conv = x.src !== "Wetter" && typeof x.same === "number" && x.same * 2 <= x.n ? " (vom alten Soll umgerechnet)" : "";
+      return `Haltestellung ${x.pct} %${x.src === "Wetter" ? " nach Wetter" : ""}${conv}${now}${low}`;
+    };
     const rows = L.rooms.map((r) => {
       const a = r.resp;
       const sub = a.active ? `${num(a.gain / 10, 2)} K je 10 Punkte · ${a.lag} h` : a.n ? `${a.n} von 20 Prüfungen` : `${a.records} von 8 Schritten`;
-      return `<div class="setrow"><div><div class="t">${esc(r.name)}</div><div class="sub">${sub}</div></div>${tag(a.active)}</div>`;
+      const hold = halt(r.halt);
+      return `<div class="setrow"><div><div class="t">${esc(r.name)}</div><div class="sub">${sub}</div>${hold ? `<div class="sub">${esc(hold)}</div>` : ""}</div>${tag(a.active)}</div>`;
     }).join("");
     return `<div class="card"><div class="t">Lernen</div>
         <div class="setrow"><div><div class="t">Ventil-Kennlinie</div><div class="sub">${esc(hs)}</div></div>${tag(h.active)}</div>${rows}</div>`;
@@ -606,6 +755,7 @@ class FbhBalancePanel extends HTMLElement {
     const focus = root.activeElement && root.activeElement.dataset && root.activeElement.dataset.a === "note";
     this._html = html;
     this._wrap.innerHTML = html;
+    this._netMorph();
     const sc = root.querySelector(".scroll");
     if (sc) sc.scrollTop = scrollY;
     const mb = root.querySelector("ha-menu-button");
@@ -662,6 +812,40 @@ header h1{font-size:1.3125rem;font-weight:600;line-height:1.19;letter-spacing:-.
 .bz-col i:first-child{border-radius:3px 3px 0 0}
 .bz-col i:last-child{border-radius:0 0 3px 3px}
 .bz-x{display:flex;justify-content:space-between}
+:host{--net-tint:#e8f0fb}
+:host(.dark){--net-tint:#12283f}
+.bz-net{position:relative;width:100%;max-width:326px;aspect-ratio:326/306;margin:8px auto 0}
+.bz-net svg{position:absolute;inset:0;width:100%;height:100%;display:block;overflow:visible}
+.bz-net .ring{fill:none;stroke:var(--hair);stroke-width:1}
+.bz-net .ring.out{stroke:var(--mut);stroke-opacity:.45}
+.bz-net .ref{fill:none;stroke:var(--ink);stroke-width:1.5;stroke-dasharray:4 4;stroke-linejoin:round}
+.bz-net .now{fill:var(--acc);fill-opacity:.16;stroke:var(--acc);stroke-width:2;stroke-linejoin:round}
+.bz-net .dot{fill:var(--acc)}
+.bz-net .sel{fill:var(--acc);stroke:var(--card);stroke-width:2}
+.bz-net .pulse{fill:var(--acc);opacity:0;transform-box:fill-box;transform-origin:center;animation:bznet 1.8s ease-out infinite}
+@keyframes bznet{from{transform:scale(1);opacity:.5}to{transform:scale(2.8);opacity:0}}
+.bz-ax{position:absolute;min-height:44px;border:0;background:transparent;padding:0;display:flex;flex-direction:column;justify-content:center;white-space:nowrap;border-radius:8px}
+.bz-ax span{font-size:.75rem;line-height:1.3;color:var(--mut)}
+.bz-ax b{font-size:.9375rem;line-height:1.3;font-weight:600}
+.bz-ax.on span{color:var(--acc);font-weight:600}
+.bz-netleg{display:flex;align-items:center;gap:16px;margin-top:8px}
+.bz-netleg span{display:flex;align-items:center;gap:6px}
+.bz-netleg .r{margin-left:auto}
+.bz-netleg i{display:block;box-sizing:border-box}
+.bz-netleg i.now{width:14px;height:10px;border-radius:2px;background:var(--net-tint);border:2px solid var(--acc)}
+.bz-netleg i.ref{width:16px;border-top:2px dashed var(--ink)}
+.bz-netd{border-top:1px solid var(--hair);margin-top:12px;padding-top:10px;display:flex;flex-direction:column;gap:8px}
+.bz-netd .line{align-items:baseline;gap:2px 12px;padding:0;flex-wrap:wrap}
+.bz-netd .line .fine{white-space:nowrap;margin-left:auto}
+.bz-nbig{display:flex;align-items:baseline;gap:8px}
+.bz-nbig b{font-size:1.75rem;font-weight:600;line-height:1.1;white-space:nowrap}
+.bz-ncells{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.bz-ncells div{background:var(--bg);border-radius:10px;padding:8px 10px;display:flex;flex-direction:column}
+.bz-ncells div.on{background:var(--net-tint)}
+.bz-ncells span{font-size:.75rem;line-height:1.4;color:var(--mut)}
+.bz-ncells div.on span{color:var(--ink)}
+.bz-ncells b{font-size:.9375rem;font-weight:600}
+.bz-nnote{font-size:.8125rem;line-height:1.35;min-height:2.7em}
 .pad{padding:16px;max-width:1280px;margin:0 auto;box-sizing:border-box}
 .pad.mob{padding-bottom:110px;max-width:560px}
 h2{font-size:1.75rem;font-weight:600;line-height:1.14;letter-spacing:-.02em;margin:4px 0}
@@ -818,7 +1002,7 @@ button.ico{border:0;padding:0;cursor:pointer}
 .man text{font-family:inherit}
 .setrow{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px 0;min-height:44px}
 @media (min-width:900px){.rooms{grid-template-columns:1fr}}
-@media (prefers-reduced-motion: reduce){.bar .fill.flow,.steps i.cur{animation:none}.sw::after{transition:none}}
+@media (prefers-reduced-motion: reduce){.bar .fill.flow,.steps i.cur,.bz-net .pulse{animation:none}.sw::after{transition:none}}
 `;
 
 if (!customElements.get("fbh-balance-panel")) customElements.define("fbh-balance-panel", FbhBalancePanel);

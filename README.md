@@ -450,6 +450,224 @@ Sensoren der Bilanz aber selbst eine Langzeitstatistik mit Stundenwerten. Die ho
 - Ist die Statistik nicht lesbar, versucht es die App fünfmal im Abstand von 30 Minuten und zählt dann ab der
   Installation weiter. Die Automatik läuft dabei unberührt.
 
+## Vorgeschichte für die Lerner, Haltestellung je Raum, Hausnetz in der Bilanz (0.7.2)
+
+Auswertung bis 31.12.: Wohnzimmer und Einliegerwohnung pendelten im Tagestakt. Das Wohnzimmer hielt nachts bei offenen
+Ventilen 22,0 bis 22,1 °C und stieg tags auf 22,8 °C. Die App drosselte dagegen bis zum Abend von 100 auf 13 %
+Wirkung; die Wirkung kam Stunden später an, als das Hoch vorbei war, und nachts holte der Abfang alles zurück. In der
+ELW ging es nach +0,5 K Wunschtemperatur bis 90 % auf (+1,1 K), dann bis 17 % zu (−0,4 K). Dazu lernten die Lerner aus
+0.7.0 erst seit dem Update, obwohl das Protokoll Wochen an Messwerten hält.
+
+**Die Lerner nehmen die Vorgeschichte aus dem Protokoll**
+
+- Einmalig nach dem Update liest die App ihr eigenes Protokoll (in einem Hintergrund-Thread) und trägt nach:
+  Wärmeleistung, Weiche, Wunschtemperatur und Wirkung je Ventil für jede Stunde; alle Stellschritte je Raum mit dem,
+  was der Raum drei Stunden danach gemacht hat; ruhige Sechs-Stunden-Blöcke als Haltepunkte.
+- Geprüft wird wie im Betrieb: jede Vorhersage an dem, was danach kam. Nichts wird scharf, das sich nicht an neuen
+  Daten bewährt hat.
+- Nachgerechnet auf den Exporten vom 6. bis 31.12.: Die Kennlinie aus der Wärmemenge entscheidet sofort (statt
+  nach etwa zwei Wochen eigener Stunden), die Raumantwort ist für Wohnzimmer ELW und Bad ELW bewährt.
+- Eintrag „Lernen“ im Protokoll: wie viele Stunden und Stellschritte übernommen wurden. Ist das Protokoll nicht
+  lesbar, versucht es die App dreimal im Abstand von 30 Minuten und lernt dann im Betrieb weiter.
+
+**Kennlinie aus der Wärmemenge**
+
+- Die Form unterhalb von „voll offen“ trennen die Daten nicht: auf 368 Heizstunden lagen bauchig (0,51), gerade
+  (0,49) und gewölbt (0,53) so dicht beieinander, dass mit jeder Woche eine andere vorn war. Sicher zeigen sie nur,
+  dass über 60 bis 70 % Stellwert keine Wärme mehr dazukommt. Deshalb gilt jetzt eine Gerade, solange sie nicht klar
+  schlechter erklärt, und unter gleich guten Geraden die mit dem späteren „voll offen“.
+- Was einmal gilt, weicht nur einer klar besseren Kennlinie. Sonst würde die App zwischen gleich guten Formen wechseln.
+- „Voll erst ab“ aus den Raumversuchen (Stand 1.1.: ELW 80 bis 85 %, Bad ELW 90 %, Thea 100 %) entfällt beim Wechsel,
+  wenn die Wärmemenge darüber nichts zeigt. Kein Ventil bewegt sich durch den Wechsel.
+- Gegenprobe am Rücklauf (Protokoll bis 1.1., je Stellschritt die Stunde davor gegen die Stunde danach): zwischen 45
+  und 60 % Stellwert rückt der Rücklauf mit jedem Schritt näher an den Vorlauf (19 Schritte), über 70 % nicht mehr
+  (45 Schritte). Zwei Messungen des Hauses sagen dasselbe: voll offen ist bei etwa 70 %.
+- Geprüft und verworfen: den Beweis aus dem Raumversuch dort zu behalten, wo ein Raum alles braucht. Am Raummodell
+  nahm die gestreckte Kennlinie einem Raum mit mehreren Kreisen Wärme (Tief 0,29 statt 0,11 K unter Soll): der
+  Stellplan verteilt dann Öffnung in einen Bereich, in dem kein Wasser mehr dazukommt. Bleibt ein Raum mit voll
+  offenen Ventilen zu kalt, öffnet „Weiter öffnen“ wie bisher und prüft neu, mit den strengeren Regeln unten.
+
+**Keine Tastschritte mehr, wenn die gemeinsame Kennlinie gilt**
+
+- Tastschritte (5 Punkte auf und ab, je 90 Minuten) liefern Stufen für die Kennlinie je Ventil aus dem Rücklauf. Gilt
+  die Kennlinie aus der Wärmemenge, lernt daraus niemand mehr. Trotzdem galt dann kein Ventil mehr als fertig gelernt.
+- Gefunden in der Nachrechnung des Updates (Speicher von 0.7.1, Stand 1.1.): die App hätte Thea, den kältesten Raum,
+  drei Stunden lang auf 65 und 60 % gedrosselt.
+- Jetzt: kein Tastschritt, solange die gemeinsame Kennlinie gilt, und keiner, bevor die Vorgeschichte übernommen ist.
+  Ein laufender endet sofort, die Ventile gehen auf ihre Stellwerte zurück.
+
+**Haltestellung je Raum**
+
+Die Stellung, mit der ein Raum sein Soll hält, rechnet die App aus allen Tagen selbst. Sie ist das Ziel der Ventile
+in beide Richtungen.
+
+- Jeder Tag (Mittag bis Mittag) liefert einen Messpunkt: wie weit die Ventile in den Stunden vor dem Tagestief offen
+  waren und wo das Tief lag. Das Tief ist das kühlste Mittel über drei Stunden am Stück. Stunden mit Lüften und die
+  zwei danach zählen nicht: in der ELW lag das Tief sonst oft mittags, nach dem Lüften.
+- Daraus wird die Öffnung, bei der das Tief am Soll gelegen hätte. Die Haltestellung ist der Median der letzten drei
+  Tage. „Öffnung“ ist der Stellwert der Ventile eines Raums, nach Auslegungs-Durchfluss gewichtet und nur bis „voll
+  offen“ der Kennlinie gezählt.
+- Ein Tag zählt mit der Hälfte seiner Abweichung. Wie stark ein Raum auf die Ventile reagiert, ist nur grob bekannt.
+  Mit dem vollen Wert schaukelt sich die Rechnung auf, sobald er doppelt so stark reagiert wie angenommen; mit der
+  Hälfte kommt sie auch dann zur Ruhe (als Test im Paket). Gerechnet wird mit 0,4 K je 10 Punkte Öffnung oder der
+  gelernten Raumantwort, wenn die stärker ist.
+- Andere Wunschtemperatur als an den Tagen: nach oben 4 Punkte je 0,1 K (so viel haben Thea von 20 auf 21 °C und die
+  ELW von 21,5 auf 22 °C gebraucht), nach unten mit der Raumantwort (2,5 Punkte je 0,1 K). Die Ventile folgen einer
+  neuen Wunschtemperatur damit sofort.
+- Umgerechnet ist angenommen, nicht gemessen. Solange die Mehrzahl der drei Tage umgerechnet ist, steht in der Anzeige
+  „vom alten Soll umgerechnet“ dabei, und die Ventile gehen nicht von oben zurück, bis an der neuen Wunschtemperatur
+  gemessen ist (die letzten 24 Stunden oder zwei der drei Tage). Die feste Zahl war in zwei von drei Fällen im Haus
+  zu klein: Bad ELW am 30.12. (umgerechnet 54 %, die Tage danach sagten 73 und 74 %; am Tag darauf lag der Raum mit
+  90 % noch 0,5 K unter Soll) und Thea am 31.12. (60 und 64 %, danach 72 bis 74 %). Untergrenze und Nachladen gelten
+  auch umgerechnet, sie wirken zur warmen Seite. Über Soll drosselt in dieser Zeit die normale Regelung, nicht tiefer
+  als die Untergrenze.
+- Die letzten 24 Stunden korrigieren das Ziel sofort, mit der Hälfte des Unterschieds: lag ihr Tief unter Soll, mehr
+  Öffnung (höchstens für 0,5 K), lag es darüber, weniger. Von einem Hoch über +0,7 K zählt der Teil darüber sofort,
+  ebenfalls zur Hälfte.
+- Stehen die Ventile mehr als einen Punkt unter dem Ziel, öffnen sie wieder dorthin. Fehlen nur ein, zwei Punkte,
+  fährt das Ventil den kleinsten Schritt (3 Punkte): in der Nachrechnung blieb der Raum sonst auf Dauer 0,1 K unter
+  Soll.
+- Stehen sie mehr als drei Punkte darüber und der Raum ist am Soll (nach Aufheizen oder Lüften; nach einer neuen
+  Wunschtemperatur erst, wenn an ihr gemessen ist), gehen sie zurück: höchstens 10 Punkte je Schritt, frühestens alle
+  60 Minuten, nicht solange der Raum fällt. Und nie unter das, was die letzten 24 Stunden voll gerechnet verlangen.
+  Im Protokoll steht „Haltestellung“ mit den Zahlen dahinter.
+- Der Abfang („zu kalt und gedrosselt“) und das Öffnen nach erkanntem Lüften springen auf die Haltestellung, nicht
+  mehr auf die zuletzt ruhige Stellung. Die stammte oft aus dem Aufheizen (30.12. Wohnzimmer zurück auf 100 %).
+- Ändert sich „voll offen“ einer Kennlinie oder die gelernte Antwortzeit, werden die Tage aus den Stundenwerten neu
+  gerechnet.
+- Die Formel mit Vorlauf und Außentemperatur (Öffnung = Faktor × (Soll − außen) / (Weiche − Soll)) rechnet mit und
+  wird an jedem neuen Tag geprüft. Sie entscheidet erst, wenn sie auf mindestens 20 Tagen im Mittel 10 % genauer
+  war als der Median. Bis zum 31.12. gibt es dafür zu wenige Tage (8 bis 13 je Raum).
+- Unter Soll bleibt alles wie bisher: schnell öffnen, Wächter, „Weiter öffnen“.
+
+Aus dem Protokoll bis 1.1. gerechnet (voll offen bei 70 %): Wohnzimmer 50 %, ELW 44 %, Thea und Bad ELW über voll
+offen. Küche, Büro, Badezimmer und Diele OG liegen unter ihrem Mindest-Stellwert: sie bleiben auch ganz gedrosselt
+über Soll. Genauer als etwa ±0,3 K sagt die Stellung das Tagestief nicht vorher (Besuch, Fenster, Sonne,
+Nachbarräume); deshalb der Median und die Korrektur aus den letzten 24 Stunden.
+
+Nachrechnung an einem Raummodell (träger Raum wie die ELW, 14 Tage, mit Vorgeschichte, Toleranz 0,1 K wie im Haus;
+nicht im Haus gemessen). Je Ablauf: Zeit mehr als 0,15 K unter Soll · Zeit mehr als 0,5 K über Soll · Ventilweg je
+Tag.
+
+| Ablauf | 0.7.1 | 0.7.2 |
+|---|---|---|
+| Wunschtemperatur +0,5 K, Wetterwechsel, Lüften, Besuch | 4 % · 4 % · 21 Punkte | 2 % · 0 % · 5 Punkte |
+| Jeden Tag lüften, eine Nacht Fenster auf Kipp | 1 % · 1 % · 55 Punkte | 2 % · 0 % · 36 Punkte |
+| Start mit Ventilen bei 90 % nach dem Aufheizen | 0 % · 6 % · 11 Punkte | 0 % · 0 % · 0 Punkte |
+| Schwach reagierender Raum wie Thea, Wunschtemperatur +1 K | 4 % · 0 % · 9 Punkte | 4 % · 0 % · 9 Punkte |
+| Stark reagierender Raum, sonst wie die erste Zeile | 6 % · 4 % · 19 Punkte | 2 % · 14 % · 11 Punkte |
+
+Die erste Ausgabe dieser Version nannte hier 22 % gegen 1 % unter Soll. Das war mit Toleranz 0,3 K gerechnet. Im Haus
+steht sie auf 0,1 K, damit regelt schon 0.7.1 enger und der Abstand ist kleiner. Was bleibt: weniger Zeit unter Soll
+und deutlich weniger Ventilweg.
+
+Bekannte Grenze (letzte Zeile): Nach dem Anheben der Wunschtemperatur ist ein Raum, der stärker reagiert als Thea und
+die ELW, zwei bis drei Tage bis 0,7 K zu warm, bis die Tage beim neuen Soll da sind.
+
+**Drosseln nach dem Tagestief**
+
+Gilt, solange ein Raum noch keine Haltestellung hat (die ersten drei Tage, fremdbeheizte Räume).
+
+- Ein Hoch, das am kühlsten Punkt der letzten 24 Stunden wieder weg war, ist Tagesgang (Sonne, Kochen, Bewohner).
+  Dagegen zu drosseln wirkt erst, wenn der Raum die Wärme wieder braucht.
+- Die Ventile eines Raums halten deshalb ihre mittlere Öffnung des letzten Tages, verschoben um das Tagestief:
+  War der Raum auch am kühlsten Punkt zu warm, wird dieser Überschuss weggenommen. Lag er dort unter Soll, bleiben
+  die Ventile etwas weiter offen. Der Teil eines Hochs über +0,7 K wird sofort gedrosselt.
+- Aus Kelvin wird Öffnung mit der Raumantwort: bewährt je Raum gelernt (ELW 0,28 K je 10 Punkte), sonst 0,4 K je
+  10 Punkte.
+- Stehen Ventile tiefer als diese Grenze, öffnen sie wieder („Tagesgang“ im Protokoll), frühestens 60 Minuten nach
+  dem letzten Schritt. So lädt der Boden nach, bevor der Raum unter Soll fällt.
+- Nach einem Aufheizen (Ventile lange weit über der Haltestellung) zählt die Haltestellung, nicht das Mittel.
+- Unter Soll bleibt alles wie bisher: schnell öffnen, Abfang, Wächter.
+
+**„Weiter öffnen“ wartet auf den Raum**
+
+- Am 29.12. begann der Versuch über die Kennlinie hinaus zwei Stunden nach einem großen Öffnungsschritt. Der Raum
+  stieg danach wegen dieses Schritts, und die App lernte daraus „voll erst ab 90 %“.
+- Der Versuch beginnt jetzt erst, wenn der letzte Schritt ganz im Raum angekommen ist (gelernte Antwortzeit, sonst
+  6 Stunden) und der Raum nicht mehr steigt. Was der Raum vorher schon an Anstieg hatte, zählt nicht als Wirkung.
+
+**Raummodell nur noch mit Beweis**
+
+- Das Raummodell (Modus „Modell“) wurde bisher scharf, sobald es die Stunden gut erklärte, an die es angepasst war.
+  Im Haus ist es das nie geworden (Güte 0,03 bis 0,19). In einer Nachrechnung hielt es aber einen Raum zwei Tage
+  4 K zu warm fest. Es entscheidet jetzt nur, wenn es auch Stunden erklärt, die es beim Anpassen nicht gesehen hat,
+  und nie, wenn es einen klar daneben liegenden Raum nicht Richtung Soll stellt. Dann entscheidet der Trend.
+
+**Protokoll**
+
+Neue Spalten am Ende, je Raum: `…_antwort_schritte`, `…_tief24`, `…_oeffnung24`, `…_drossel_frei`, `…_drossel_grenze`,
+`…_haltestellung`, `…_halt_tage`, `…_halt_median`, `…_halt_formel`, `…_halt_formel_aktiv`, `…_halt_geprueft`,
+`…_halt_24h` (was die letzten 24 Stunden verlangen), `…_halt_tief`, `…_halt_ziel`, `…_halt_rueck` (Ziel nach dem
+Aufheizen), `…_halt_am_soll` (wie viele der drei Tage an der Wunschtemperatur von jetzt gemessen sind),
+`…_halt_rueck_frei` (1: die Ventile dürfen von oben zurück), dazu `vorgeschichte` und für das Hausnetz
+`hausnetz_nicht_kalt`, `hausnetz_nicht_warm`, `hausnetz_schritte` (heute bis jetzt). Hat eine sehr alte Protokolldatei
+ihre Spalten an anderer Stelle, wandert beim neuen Kopf jeder Wert unter seinen Namen (bisher wurde nur die Kopfzeile
+ersetzt).
+
+**Anzeige**
+
+Unter „Mehr“ steht bei „Lernen“ je Raum die berechnete Haltestellung, die Öffnung von jetzt und das Tagestief. Liegt
+die Haltestellung unter dem Mindest-Stellwert oder über „voll offen“, steht das dort, ebenso „vom alten Soll
+umgerechnet“.
+
+**Update von 0.7.1 nachgerechnet**
+
+Mit dem Speicher, den 0.7.1 selbst schreibt (Stand 1.1. 17:15, Toleranz 0,1 K), und dem Protokoll seit 6.12.:
+
+- Kein Fehler, in den ersten 15 Minuten bewegt sich kein Ventil, kein Tastschritt.
+- Nichts beginnt bei null: 479 Stunden mit Wärmeleistung und 200 Stellschritte übernommen, die Kennlinie aus der
+  Wärmemenge entscheidet sofort (gerade von 0 bis 70 %), die Raumantwort ist für ELW und Bad ELW bewährt, die
+  Haltestellung steht für acht Räume. Die Stellwerte bleiben, Grundstellungen und Haltepunkte sind auf die neue
+  Kennlinie umgerechnet.
+- Was entfällt: die Kennlinien je Ventil aus dem Rücklauf (sie erklären die Wärmeleistung zu 41 %, die gemeinsame zu
+  60 %) und „voll erst ab“ über 70 %.
+- Erste Schritte in acht Stunden: Wohnzimmer von 53 auf 49 % Öffnung, ELW in drei Schritten von 67 auf 50 % (Raum
+  1,1 K über Soll, nicht tiefer als 46 %). Thea und Bad ELW bleiben voll offen, die übrigen am Mindest-Stellwert.
+- Auch für die Stände 30.12. 18:00, 31.12. 10:30 und 1.1. 07:00 gerechnet: ohne Fehler, ohne Ventilbewegung beim
+  Start. Am 30.12. bleibt V5 (Bad ELW) bei 90 %, am 31.12. V7 (Thea) bei 80 %: dort ist die Haltestellung noch
+  umgerechnet.
+
+**Hausnetz oben im Reiter Bilanz**
+
+Ganz oben im Reiter „Bilanz“ steht ein Netz mit sechs Achsen, außen ist besser. Die beiden Karten darunter bleiben,
+wie sie waren. Die Fläche zeigt den gewählten Zeitraum (1d, 7d, 30d), die gestrichelte Linie den Vergleich: bei 1d die
+sieben Tage, sonst heute. Tippen auf eine Achse erklärt sie darunter mit Wert, Skala, allen drei Zeiträumen und einem
+Satz aus den gezählten Werten. Beim Wechsel des Zeitraums wandert die Fläche in 450 ms zu den neuen Werten; ist
+Bewegung im System abgeschaltet, steht sie sofort.
+
+| Achse | Wert | Mitte | außen |
+|---|---|---|---|
+| Arbeitszahl | kWh Wärme je kWh Strom | 2 | 7 |
+| Vom Dach | Anteil des Heizstroms vom Dach | 0 % | 100 % |
+| Nie zu kalt | Anteil der Raumstunden nicht unter Soll − Toleranz | 0 % | 100 % |
+| Nicht zu warm | Anteil der Raumstunden nicht über Soll + Toleranz + 0,2 K | 0 % | 100 % |
+| Ventilruhe | Stellschritte der Automatik je Tag, alle Räume | 60 | 0 |
+| Wenig Takten | Verdichterstarts je Tag | 26 | 2 |
+
+- Gezählt wird, was die App für ihre Tageszeilen („Kennzahl“) ohnehin zählt: je Raum die Messpunkte mit Automatik,
+  ohne Lüften und Pause. Mitgeheizte Räume (im Haus Schlafzimmer und Diele OG) zählen bei „kalt“ und „warm“ nicht,
+  ihre Stellschritte schon.
+- „heute“ ist der Stand bis jetzt. Über mehrere Tage stehen Stellschritte und Starts je Tag; der laufende Tag zählt
+  dabei als der Teil eines Tages, der schon vorbei ist.
+- „Nicht zu warm“ zählt auch, wenn Sonne oder Kochen den Raum über Soll heben. Die Achse sagt, wie oft es wärmer war
+  als gewünscht, nicht warum.
+- Der Satz zur Arbeitszahl nennt das Mittel der Außentemperatur im Zeitraum, damit zwei Zeiträume vergleichbar sind.
+- Die Tage vor dem Update zählt die App einmalig aus ihrem Protokoll nach (Hintergrund-Thread, mit der Toleranz von
+  heute). Selbst gezählte Tage bleiben. Im Protokoll steht dazu ein Eintrag „System“. Ist die Datei nicht lesbar,
+  versucht es die App dreimal im Abstand von 30 Minuten, danach zählt das Netz ab jetzt.
+- Geprüft gegen die Tageszeilen, die die App im Haus selbst geschrieben hat: Stellschritte gleich an allen 171
+  Raumtagen vom 13. bis 31.12., Minuten unter und über dem Regelband gleich an allen 36 Raumtagen, seit sie gezählt
+  werden (28. bis 31.12.), Verdichterstarts gleich an allen 5 Tagen.
+- Stand 1.1. 17:15 aus dem Protokoll: heute nie zu kalt 95 %, nicht zu warm 33 % (am längsten über Soll: Büro Fia,
+  Küche, Badezimmer), 21 Stellschritte, 12 Verdichterstarts. Sieben Tage: 90 % und 40 %, 21 Stellschritte und
+  3,7 Starts je Tag. Den Verdichter zählt die App erst seit 27.12. (0.6.14), ältere Tage haben dort keinen Wert.
+- Tageswerte bleiben 35 Tage im Speicher, wie die Stunden der Bilanz.
+- Ein Fehler im Netz nimmt weder die Karten darunter noch das Protokoll noch die Regelung mit.
+
+**Offen, nicht in dieser Version:** Küche, Büro und Badezimmer stehen am Mindest-Stellwert und sind trotzdem über
+Soll (ihre Haltestellung liegt darunter); Thea und Bad ELW sind voll offen und knapp unter Soll (Heizkurve am Anschlag).
+
 ## Installation (HACS)
 
 1. HACS → ⋮ → **Benutzerdefinierte Repositories** → URL dieses Repos, Typ **Integration** → Hinzufügen.
